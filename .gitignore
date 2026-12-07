@@ -93,3 +93,6 @@ logs/
 
 # Local Pi profile and installed tooling (managed outside this repository)
 /.pi/
+
+# Device backups
+ep133-backup-*/
