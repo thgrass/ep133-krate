@@ -5,13 +5,15 @@ import tempfile
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from queue import Empty, Queue
 from typing import Any, Callable
 
 from core.client import EP133Client, DownloadCancelledError, SlotEmptyError
 from core.models import MAX_SAMPLE_RATE
+from core.pads import GROUP_LABELS
+from core.projects import apply_factory_tar, download_all, reset_projects, upload_all
 
 from core.audio import extract_waveform_bins, extract_fingerprint
 from core.ops import (
@@ -151,6 +153,137 @@ class DeviceWorker(threading.Thread):
         self._emit_success(f"Renamed slot {slot:03d} to '{new_name}'", started_at=t_start)
         # Slot still exists — skip list_sounds + get_node_metadata; patch directly.
         self._emit("inventory_enriched", updates={slot: {"name": new_name}})
+
+    def _resolve_project(self, req: WorkerRequest, client: EP133Client, phases: dict[str, float]) -> int:
+        project = req.payload.get("project")
+        if project is None:
+            project = self._timed("device.get_active_project", phases, client.get_active_project)
+            if project is None:
+                raise ValueError("Could not determine the active project; pick one with 1-9")
+        return int(project)
+
+    def _emit_pad_map(self, client: EP133Client, project: int, phases: dict[str, float], op: str = "pad_map") -> None:
+        pad_map = self._timed(
+            "device.read_pad_map",
+            phases,
+            client.read_pad_map,
+            project,
+            progress=self._make_progress_cb(op),
+        )
+        sounds = self._timed("device.list_sounds", phases, client.list_sounds)
+        projects = self._timed("device.list_projects", phases, client.list_projects)
+        slot_names: dict[str, str] = {}
+        for slot in pad_map.used_slots():
+            entry = sounds.get(slot) or {}
+            slot_names[str(slot)] = str(entry.get("name") or f"slot {slot:03d}")
+        self._emit(
+            "pad_map",
+            project=project,
+            pad_map=asdict(pad_map),
+            slot_names=slot_names,
+            projects=projects,
+        )
+
+    def _handle_pad_map(self, req: WorkerRequest, client: EP133Client, phases: dict[str, float], t_start: float) -> None:
+        project = self._resolve_project(req, client, phases)
+        self._emit_pad_map(client, project, phases, op=req.op)
+
+    def _handle_assign_pads(self, req: WorkerRequest, client: EP133Client, phases: dict[str, float], t_start: float) -> None:
+        project = self._resolve_project(req, client, phases)
+        assignments = req.payload.get("assignments") or []
+        total = len(assignments)
+        for k, (g, i, slot) in enumerate(assignments, start=1):
+            g, i = int(g), int(i)
+            label = f"{GROUP_LABELS[g]}{i}" if 0 <= g < len(GROUP_LABELS) else f"{g}:{i}"
+            msg = f"Pad {label} -> slot {int(slot):03d}" if slot else f"Clear pad {label}"
+            self._emit_progress(req.op, k, total, msg)
+            self._timed("device.set_pad_slot", phases, client.set_pad_slot, project, g, i, slot)
+        self._emit_success(f"Assigned {total} pad{'s' if total != 1 else ''} on project {project}", started_at=t_start)
+        self._emit_pad_map(client, project, phases)
+
+    def _handle_download_project(self, req: WorkerRequest, client: EP133Client, phases: dict[str, float], t_start: float) -> None:
+        project = int(req.payload["project"])
+        output_path = str(req.payload["output_path"])
+        result = self._timed("device.download_project", phases, client.download_project, project, output_path)
+        self._emit_success(f"Downloaded project {project} to {result}", started_at=t_start)
+
+    def _handle_put_project(self, req: WorkerRequest, client: EP133Client, phases: dict[str, float], t_start: float) -> None:
+        project = int(req.payload["project"])
+        tar_path = str(req.payload["tar_path"])
+        self._timed("device.put_project", phases, client.put_project, project, tar_path)
+        self._emit_success(f"Uploaded project TAR to project {project} (reloaded)", started_at=t_start)
+        self._emit_pad_map(client, project, phases)
+
+    def _handle_rename_project(self, req: WorkerRequest, client: EP133Client, phases: dict[str, float], t_start: float) -> None:
+        project = int(req.payload["project"])
+        name = str(req.payload["name"])
+        self._timed("device.rename_project", phases, client.rename_project, project, name)
+        self._emit_success(f"Renamed project {project} to '{name}'", started_at=t_start)
+        self._emit_pad_map(client, project, phases)
+
+    def _handle_reset_projects(self, req: WorkerRequest, client: EP133Client, phases: dict[str, float], t_start: float) -> None:
+        summary = self._timed(
+            "device.reset_projects", phases, reset_projects, client,
+            progress=self._make_progress_cb(req.op),
+        )
+        n_pads = int(summary.get("pads_cleared", 0))
+        n_proj = int(summary.get("projects_reset", 0))
+        self._emit_success(
+            f"Reset {n_proj} project{'s' if n_proj != 1 else ''} "
+            f"(cleared {n_pads} pad{'s' if n_pads != 1 else ''}, project 1 active)",
+            started_at=t_start,
+        )
+        project = self._timed("device.get_active_project", phases, client.get_active_project)
+        if project:
+            self._emit_pad_map(client, project, phases)
+
+    def _handle_apply_factory_tar(self, req: WorkerRequest, client: EP133Client, phases: dict[str, float], t_start: float) -> None:
+        tar_path = str(req.payload["tar_path"])
+        summary = self._timed(
+            "device.apply_factory_tar", phases, apply_factory_tar, client, tar_path,
+            progress=self._make_progress_cb(req.op),
+        )
+        projects = summary.get("projects") or []
+        self._emit_success(
+            f"Applied factory TAR '{tar_path}' to {len(projects)} project{'s' if len(projects) != 1 else ''}",
+            started_at=t_start,
+        )
+        project = self._timed("device.get_active_project", phases, client.get_active_project)
+        if project:
+            self._emit_pad_map(client, project, phases)
+
+    def _handle_activate_project(self, req: WorkerRequest, client: EP133Client, phases: dict[str, float], t_start: float) -> None:
+        project = int(req.payload["project"])
+        active = self._timed("device.set_active_project", phases, client.set_active_project, project)
+        self._emit("project_activated", project=active)
+        self._emit_success(f"Active project is now {active}", started_at=t_start)
+
+    def _handle_backup_all(self, req: WorkerRequest, client: EP133Client, phases: dict[str, float], t_start: float) -> None:
+        out_dir = Path(str(req.payload["output_dir"]))
+        result = self._timed(
+            "device.download_all", phases, download_all, client, out_dir,
+            progress=self._make_progress_cb(req.op),
+        )
+        self._emit_success(f"Backed up entire device to {result}", started_at=t_start)
+
+    def _handle_restore_all(self, req: WorkerRequest, client: EP133Client, phases: dict[str, float], t_start: float) -> None:
+        src_dir = Path(str(req.payload["src_dir"]))
+        summary = self._timed(
+            "device.upload_all", phases, upload_all, client, src_dir,
+            progress=self._make_progress_cb(req.op),
+        )
+        slots = summary.get("uploaded_slots") or []
+        projects = summary.get("uploaded_projects") or []
+        skipped = summary.get("skipped") or []
+        parts = [
+            f"{len(slots)} sample{'s' if len(slots) != 1 else ''}",
+            f"{len(projects)} project{'s' if len(projects) != 1 else ''}",
+        ]
+        msg = f"Restored {' + '.join(parts)} from {src_dir}"
+        if skipped:
+            msg += f" (skipped {len(skipped)})"
+        self._emit_success(msg, started_at=t_start)
+        self._emit_inventory(client, phases=phases)
 
     def _handle_audition(self, req: WorkerRequest, client: EP133Client, phases: dict[str, float], t_start: float) -> None:
         slot = int(req.payload["slot"])
@@ -775,6 +908,16 @@ _OP_HANDLERS: dict[str, Callable[..., None]] = {
     "copy": DeviceWorker._handle_copy,
     "move": DeviceWorker._handle_move,
     "audition": DeviceWorker._handle_audition,
+    "pad_map": DeviceWorker._handle_pad_map,
+    "assign_pads": DeviceWorker._handle_assign_pads,
+    "reset_projects": DeviceWorker._handle_reset_projects,
+    "apply_factory_tar": DeviceWorker._handle_apply_factory_tar,
+    "activate_project": DeviceWorker._handle_activate_project,
+    "download_project": DeviceWorker._handle_download_project,
+    "put_project": DeviceWorker._handle_put_project,
+    "rename_project": DeviceWorker._handle_rename_project,
+    "backup_all": DeviceWorker._handle_backup_all,
+    "restore_all": DeviceWorker._handle_restore_all,
     "delete": DeviceWorker._handle_delete,
     "bulk_delete": DeviceWorker._handle_bulk_delete,
     "batch_upload": DeviceWorker._handle_batch_upload,

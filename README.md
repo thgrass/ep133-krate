@@ -53,11 +53,24 @@ krate put kick.wav 43 --name "kick"     # upload to slot 43
 krate tui
 ```
 
-Arrow keys navigate slots. Single-key shortcuts for every operation:
-upload, download, move, copy, rename, delete, optimize, squash, and
-audition. Multi-select with `Space`, bulk operations on selections.
+One screen, laid out like the official EP sample tool web app: the device
+faceplate on the left (LCD with the braille waveform of the active pad's
+sample and the `[A] 5 001 name 0.5S 44.0KB` status line, group buttons
+`A B C D`, the 12 pads of the active group with their key legends, and the
+`project 01` selector) and the `sample library` on the right (storage
+meter, slot rows `001 name 0.5S 44.0KB ● ↓x`, and the KICK…SFX tabs on the
+right edge — `←`/`→` or PgUp/PgDn switch tab). `Tab` moves focus between
+library and faceplate. Single-key shortcuts: `space` listens (preview),
+`enter` renames, `m` marks multi-select, `u` uploads at the cursor, `d`
+downloads, `x` deletes (asks first), `M`/`c` move/copy, `a` assigns the
+selected slot to the pad under the cursor, `1-9` (faceplate) picks the
+project, `g` cycles the group, `enter` on a pad plays it, `b` opens the
+`backup & restore` screen (projects, local backup/restore, factory
+restore). `C` cleans the entire device (after a confirmation dialog; with
+`krate tui --factory-tar FILE` the TAR is uploaded to every project too).
 `?` shows all keybindings. Waveforms render in braille using a SHA-256
 fingerprint cache — previously viewed slots skip the MIDI round-trip.
+Layout adapts to the terminal (reasonable minimum 80x24).
 
 <!-- TODO: screenshot.png -->
 
@@ -74,17 +87,32 @@ krate ls --page 2                       # slots 100–199
 krate ls --all                          # all 999 slots
 krate info 43                           # name, size, duration
 krate info 1-50                         # range
+krate pads                              # pad grid of the active project (like the EP sample tool)
+krate pads -p 3                         # pad grid of project 3
+krate pads --all                        # pad grids of all projects
+
+# projects
+krate projects                          # list projects 1-9, active marked
+krate projects use 3                    # switch the active project on the device
+krate projects rename 3 "my beat"       # rename a project
 
 # transfer
 krate get 43 ./kick.wav
 krate put ./kick.wav 43
 krate put ./kick.wav 43 --name "afterparty kick"
+krate get-project 3 ./project3.tar      # download an entire project (TAR)
+krate put-project 3 ./project3.tar -y   # upload a project TAR (replaces + reloads it)
+krate get-all ./backup                  # download ALL files (samples + all projects)
+krate put-all ./backup -y               # upload all files from a get-all directory
 
 # manage
 krate mv 43 50
 krate cp 43 50
 krate rm 43
 krate rename 43 "new name"
+krate clean                             # delete ALL samples + reset all 9 projects (pads, names, active=1) — asks first; -y to skip
+krate clean --factory-tar factory.tar   # also PUT a factory project TAR over all 9 projects
+                                        # (capture one from a fresh device: krate get-project 1 factory.tar)
 
 # optimize (native rate: 46875 Hz — stereo and higher-rate files waste flash)
 krate optimize 43                       # stereo → mono, downsample if needed

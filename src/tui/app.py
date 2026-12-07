@@ -5,11 +5,11 @@ import time
 from queue import Empty, Queue
 from typing import Any, Iterable, cast
 
-from textual import events
+from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
-from textual.widgets import DataTable, Footer, Static, TextArea
+from textual.widgets import DataTable, Static, TextArea
 
 
 class _LogView(TextArea, can_focus=False):
@@ -19,25 +19,109 @@ from . import actions
 from .debug_log import DebugLogger
 from .file_picker import pick_files
 from .dialog_log import DialogLogger
+from .keybar import KeyBar
+from .pads_screen import PadGridWidget, PadViewState
 from core.waveform_store import WaveformStore
+from .tool_widgets import (
+    LIBRARY_TABS, BackupPanel, GroupsRow, LcdWidget, LibHead, TabsStrip, clamp, fmt_size,
+)
 from .waveform_widget import WaveformWidget
-from core.models import Sample, MAX_SAMPLE_RATE
+from core.models import MAX_SAMPLE_RATE
+from core.pads import GROUP_LABELS, KEYPAD_KEYS, MAX_PROJECTS
 from .selectors import parse_selector
 from .state import FoldedRegion, SlotRow, TuiState, build_visible_rows, find_empty_runs
-from .ui import ConfirmModal, DetailsWidget, HelpModal, OptimizeModal, TextInputModal, table_row_values
+from .ui import ConfirmModal, HelpModal, OptimizeModal, TextInputModal, table_row_values
 from .worker import DeviceWorker, WorkerEvent
+
+#: App version shown in the top bar (mirrors pyproject.toml).
+APP_VERSION = "0.1.0"
+
+#: Reasonable minimum terminal size; below this the layout degrades gracefully.
+MIN_TERMINAL = (80, 24)
 
 
 class TUIApp(App[None]):
     CSS = """
+    #topbar {
+        height: 1;
+        background: #16202e;
+    }
+    #topbar_left {
+        width: 1fr;
+        height: 1;
+        padding: 0 1;
+        background: transparent;
+    }
+    #topbar_right {
+        width: auto;
+        height: 1;
+        padding: 0 1;
+        background: transparent;
+    }
     #main {
         height: 1fr;
     }
-    #slots_pane {
-        width: 2fr;
+    #device {
+        width: 38;
+        min-width: 36;
+        max-width: 56;
     }
-    #slots_pane DataTable {
+    #lcd {
+        border: round $accent;
+        height: 9;
+    }
+    #lcd_mode {
+        height: 1;
+        padding: 0 1;
+        color: $text-muted;
+    }
+    #lcd #waveform {
+        border: none;
+        padding: 0 1;
         height: 1fr;
+    }
+    #lcd_status {
+        height: 1;
+        padding: 0 1;
+        overflow: hidden;
+    }
+    #groups {
+        height: 1;
+        padding: 0 1;
+    }
+    #pads {
+        height: 10;
+        padding: 0;
+    }
+    #project {
+        height: 1;
+        padding: 0 1;
+    }
+    #library {
+        width: 1fr;
+    }
+    #libhead {
+        height: 1;
+        padding: 0 1;
+        background: #16202e;
+    }
+    #libbody {
+        height: 1fr;
+    }
+    #slots {
+        width: 1fr;
+        height: 1fr;
+    }
+    #tabs {
+        width: 8;
+        height: 1fr;
+        padding: 0 0 0 1;
+        border-left: solid $boost;
+    }
+    #backup {
+        display: none;
+        height: 1fr;
+        padding: 0 1;
     }
     #status {
         height: 1;
@@ -61,22 +145,8 @@ class TUIApp(App[None]):
         padding: 0 1;
         background: transparent;
     }
-    #inspector {
-        width: 1fr;
-    }
-    #details {
-        padding: 1;
-        border: round $boost;
-        height: auto;
-        min-height: 9;
-    }
-    #waveform {
-        border: round $accent;
-        padding: 0 1;
-        height: 1fr;
-    }
     #logs {
-        height: 12;
+        height: 10;
         border: round $boost;
     }
     #logs.hidden {
@@ -100,33 +170,44 @@ class TUIApp(App[None]):
     """
 
     BINDINGS = [
-        Binding("ctrl+r", "refresh", "Reload"),
-        Binding("enter", "view_details", "Details"),
+        Binding("ctrl+r", "refresh", "Reload", show=False),
+        Binding("tab", "toggle_focus", "Device", show=False, priority=True),
+        Binding("shift+tab", "toggle_focus", show=False, priority=True),
+        Binding("enter", "rename", "Rename"),
         Binding("escape", "cancel", "Cancel", show=False),
         Binding("up", "cursor_up", "Up", show=False),
         Binding("down", "cursor_down", "Down", show=False),
-        Binding("d", "download", "Download"),
-        Binding("u", "upload", "Upload"),
-        Binding("c", "copy", "Copy"),
-        Binding("m", "start_move", "Move"),
-        Binding("r", "rename", "Rename"),
-        Binding("space", "toggle_select", "Select"),
-        Binding("v", "select_expr", "Select Expr"),
-        Binding("f", "toggle_fold", "Fold"),
-        Binding("F", "fold_all", "Fold All", show=False),
-        Binding("l", "toggle_logs", "Logs"),
-        Binding("s", "squash", "Squash"),
-        Binding("o", "optimize", "Optimize"),
-        Binding("O", "optimize_all", "Optimize All"),
-        Binding("backspace", "delete", "Delete"),
+        Binding("left", "tab_prev", "Tab-", show=False),
+        Binding("right", "tab_next", "Tab+", show=False),
+        Binding("home", "first_row", show=False),
+        Binding("end", "last_row", show=False),
+        Binding("pageup", "tab_prev", show=False),
+        Binding("pagedown", "tab_next", show=False),
+        Binding("space", "audition", "Listen"),
+        Binding("p", "audition", "Play", show=False),
+        Binding("m", "toggle_select", "Mark", show=False),
+        Binding("M", "start_move", "Move", show=False),
+        Binding("c", "copy", "Copy", show=False),
+        Binding("r", "rename", "Rename", show=False),
+        Binding("d", "download", "Down"),
+        Binding("x", "delete", "Delete"),
+        Binding("backspace", "delete", "Delete", show=False),
         Binding("delete", "delete", "Delete", show=False),
+        Binding("u", "upload", "Upload"),
+        Binding("a", "assign_to_pad", "Assign", show=False),
+        Binding("v", "select_expr", "Select Expr", show=False),
+        Binding("f", "toggle_fold", "Fold", show=False),
+        Binding("F", "fold_all", "Fold All", show=False),
+        Binding("s", "squash", "Squash", show=False),
+        Binding("o", "optimize", "Optimize", show=False),
+        Binding("O", "optimize_all", "Optimize All", show=False),
+        Binding("C", "clean_device", "Clean device", show=False),
+        Binding("b", "backup_view", "Backup"),
+        Binding("l", "toggle_logs", "Logs", show=False),
         Binding("j", "cursor_down", "Down", show=False),
         Binding("k", "cursor_up", "Up", show=False),
-        Binding("ctrl+d", "page_down", "Page Down", show=False),
-        Binding("ctrl+u", "page_up", "Page Up", show=False),
         Binding("q", "quit", "Quit"),
         Binding("question_mark", "help", "Help", show=False),
-        Binding("p", "audition", "Play", show=False),
     ]
 
     def __init__(
@@ -136,6 +217,7 @@ class TUIApp(App[None]):
         debug_log: str | None = None,
         dialog_log: str | None = None,
         alt_file_picker: bool = False,
+        factory_tar: str | None = None,
     ):
         super().__init__()
         self.device_name = device_name
@@ -143,6 +225,7 @@ class TUIApp(App[None]):
         self.debug_log = debug_log
         self.dialog_log = dialog_log
         self.alt_file_picker = bool(alt_file_picker)
+        self.factory_tar = factory_tar
 
         self.state = TuiState()
         self._request_queue: Queue[actions.WorkerRequest] = Queue()
@@ -158,12 +241,19 @@ class TUIApp(App[None]):
         self._waveform_pending: set[int] = set()
         self._waveform_store = WaveformStore()
         self._waveform_precalc_active: bool = False
-        self._logs_visible: bool = True
+        self._logs_visible: bool = False  # log pane is an overlay; one screen by default
         self._folded_regions: set[tuple[int, int]] = set()
         self._visible_rows: list[FoldedRegion | SlotRow] = []
         self._log_lines: list[str] = []
         self._progress_current: int = 0
         self._progress_total: int = 0
+
+        # Single-screen "EP sample tool" layout state
+        self.focus_pane: str = "library"  # "library" | "device"
+        self.tab_idx: int = 0              # active library tab (LIBRARY_TABS)
+        self.backup_view: bool = False     # right panel shows backup & restore
+        self._backup_cursor: int = 0       # highlighted project row in backup view
+        self._assigned_slots: set[int] = set()  # slots assigned in the shown project
 
         # Playback cursor animation
         self._play_slot: int | None = None
@@ -177,21 +267,37 @@ class TUIApp(App[None]):
         self._spinner_idx: int = 0
         self._spinner_timer: Any | None = None
 
+        # Device faceplate pad view (left panel, always visible)
+        self.pad_view = PadViewState()
+
     def compose(self) -> ComposeResult:
+        # Single screen mirroring the official EP sample tool:
+        # top connection bar, device faceplate left, sample library right,
+        # status line + key bar at the bottom, log pane as hidden overlay.
+        with Horizontal(id="topbar"):
+            yield Static(f"EP TOOL  v{APP_VERSION}", id="topbar_left")
+            yield Static("USB ⚪ please connect!", id="topbar_right")
         with Horizontal(id="main"):
-            with Vertical(id="slots_pane"):
-                yield DataTable(id="slots")
-                with Horizontal(id="status"):
-                    yield Static("", id="status_left")
-                    yield Static("", id="status_right")
-            with Vertical(id="inspector"):
-                yield DetailsWidget(id="details")
-                yield WaveformWidget(id="waveform")
+            with Vertical(id="device"):
+                yield LcdWidget(id="lcd")
+                yield GroupsRow(id="groups")
+                yield PadGridWidget(id="pads")
+                yield Static("project 01", id="project")
+            with Vertical(id="library"):
+                yield LibHead(id="libhead")
+                with Horizontal(id="libbody"):
+                    yield DataTable(id="slots")
+                    yield TabsStrip(id="tabs")
+                yield BackupPanel(id="backup")
+        with Horizontal(id="status"):
+            yield Static("", id="status_left")
+            yield Static("", id="status_right")
         yield _LogView("", read_only=True, id="logs", show_line_numbers=False)
-        yield Footer()
+        yield KeyBar(id="keybar")
 
     def on_mount(self) -> None:
         self._init_table()
+        self.query_one("#logs", _LogView).add_class("hidden")
         self._debug_logger = DebugLogger(
             enabled=self.debug_enabled,
             output_path=self.debug_log,
@@ -213,12 +319,16 @@ class TUIApp(App[None]):
         self.set_interval(0.05, self._drain_worker_events)
 
         self._update_status("IDLE")
+        self._update_topbar()
+        self._update_libhead()
         if self._debug_logger and self._debug_logger.path:
             self._log(f"Debug capture: {self._debug_logger.path}")
         if self._dialog_logger and self._dialog_logger.path:
             self._log(f"Dialog log: {self._dialog_logger.path}")
         self._queue_request(actions.refresh_inventory())
+        self._queue_request(actions.pad_map(None))
         self.query_one("#slots", DataTable).focus()
+        self._relayout()
 
     def on_unmount(self) -> None:
         self._shutdown_worker()
@@ -236,19 +346,56 @@ class TUIApp(App[None]):
             self._dialog_logger = None
 
     def _init_table(self) -> None:
-        from rich.text import Text
         table = self.query_one("#slots", DataTable)
         table.cursor_type = "row"
+        self._col_keys: list = []
+        self._layout_columns()
+        self._refresh_table()
+
+    def _layout_columns(self) -> None:
+        """Smart column sizing: fixed official-style columns, name gets the rest."""
+        from rich.text import Text
+        table = self.query_one("#slots", DataTable)
+        table.clear(columns=True)
+        # marker, slot, name(flex), duration, size, assigned dot, actions
+        fixed = 2 + 4 + 6 + 8 + 1 + 2 + 6  # incl. padding/separators
+        table_w = max(20, table.content_size.width or table.size.width or 60)
+        name_w = max(8, table_w - fixed)
         self._col_keys = [
             table.add_column(" ", width=2),
             table.add_column("Slot", width=4),
-            table.add_column("Name", width=45),
-            table.add_column(Text("Size", justify="right"), width=9),
-            table.add_column("CH", width=2),
-            table.add_column("Rate", width=6),
-            table.add_column(Text("Sec", justify="right"), width=10),
+            table.add_column("Name", width=name_w),
+            table.add_column(Text("Sec", justify="right"), width=6),
+            table.add_column(Text("Size", justify="right"), width=8),
+            table.add_column("●", width=1),
+            table.add_column("↓x", width=2),
         ]
+
+    def _relayout(self) -> None:
+        """Smart size calculations for the single screen (min terminal 80x24).
+
+        Left device panel takes ~45% of the width (clamped), the library tab
+        strip hides on narrow terminals, the LCD flexes with the height, and
+        the library columns are re-fit.
+        """
+        try:
+            w, h = self.size.width, self.size.height
+        except Exception:
+            w, h = MIN_TERMINAL
+        w = max(MIN_TERMINAL[0], w)
+        h = max(MIN_TERMINAL[1], h)
+        device_w = clamp(round(w * 0.45), 36, 56)
+        self.query_one("#device").styles.width = device_w
+        tabs = self.query_one("#tabs", TabsStrip)
+        tabs.display = w >= 96
+        logs_h = 10 if self._logs_visible else 0
+        main_h = max(10, h - 3 - logs_h)  # topbar + status + keybar
+        lcd_h = clamp(main_h - 12, 7, 16)  # groups(1) + pads(10) + project(1)
+        self.query_one("#lcd", LcdWidget).styles.height = lcd_h
+        self._layout_columns()
         self._refresh_table()
+        self.query_one("#pads", PadGridWidget).refresh()
+        self.query_one("#waveform", WaveformWidget).refresh()
 
     def _get_visual_row(self, slot: int) -> 'SlotRow':
         from copy import copy
@@ -291,7 +438,7 @@ class TUIApp(App[None]):
                     break
         self._folded_regions = new_regions
 
-        self._visible_rows = build_visible_rows(self.state.slots, self._folded_regions)
+        self._visible_rows = self._tab_visible_rows()
         for item in self._visible_rows:
             if isinstance(item, FoldedRegion):
                 # Key for a folded region: "fold:<start>-<end>"
@@ -301,7 +448,8 @@ class TUIApp(App[None]):
                 slot = item.slot
                 row = self._get_visual_row(slot)
                 selected = slot in self.state.selected_slots
-                table.add_row(*table_row_values(row, selected), key=str(slot))
+                assigned = slot in self._assigned_slots
+                table.add_row(*table_row_values(row, selected, assigned), key=str(slot))
 
         # Find the table row index for the currently selected slot.
         cursor_row = self._slot_to_table_row(self.state.selected_slot)
@@ -317,6 +465,23 @@ class TUIApp(App[None]):
             )
         except Exception:
             pass
+
+    def _tab_range(self) -> tuple[int, int]:
+        _label, lo, hi = LIBRARY_TABS[self.tab_idx % len(LIBRARY_TABS)]
+        return lo, hi
+
+    def _tab_visible_rows(self) -> list[FoldedRegion | SlotRow]:
+        """Visible rows restricted to the active library tab's slot range."""
+        lo, hi = self._tab_range()
+        rows: list[FoldedRegion | SlotRow] = []
+        for item in build_visible_rows(self.state.slots, self._folded_regions):
+            if isinstance(item, FoldedRegion):
+                if item.end_slot < lo or item.start_slot > hi:
+                    continue
+            elif not (lo <= item.slot <= hi):
+                continue
+            rows.append(item)
+        return rows
 
     def _slot_to_table_row(self, slot: int) -> int:
         """Return the DataTable row index for *slot*, or the closest available row."""
@@ -334,17 +499,21 @@ class TUIApp(App[None]):
             self._refresh_table()
             return
         table = self.query_one("#slots", DataTable)
+        lo, hi = self._tab_range()
         for slot in slot_nums:
             if slot not in self.state.slots:
                 continue
+            if not (lo <= slot <= hi):
+                continue  # row lives on another library tab
             row = self._get_visual_row(slot)
             selected = slot in self.state.selected_slots
-            values = table_row_values(row, selected)
+            assigned = slot in self._assigned_slots
+            values = table_row_values(row, selected, assigned)
             try:
                 for col_idx, val in enumerate(values):
                     table.update_cell(str(slot), self._col_keys[col_idx], val)
-            except KeyError:
-                pass  # Row removed by fold/rebuild
+            except Exception:
+                pass  # Row not on this tab / removed by fold/rebuild
 
     def _update_selection_display(self, prev_selected: set[int]) -> None:
         """Update the selection marker column only for rows whose state changed."""
@@ -361,6 +530,8 @@ class TUIApp(App[None]):
                 pass
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if self.focus_pane != "library":
+            return
         old_slot = self.state.selected_slot
         # Map DataTable row index back to a slot number.
         table_row_idx = event.cursor_row
@@ -391,20 +562,44 @@ class TUIApp(App[None]):
         else:
             self._update_waveform(self.state.selected_slot)
 
-    def on_resize(self) -> None:
-        self.query_one("#waveform", WaveformWidget).refresh()
+    def on_resize(self, event: events.Resize | None = None) -> None:
+        self._relayout()
 
     def on_key(self, event: events.Key) -> None:
-        if event.key not in {"up", "down", "enter"}:
+        # Backup & restore screen: route its keys before any app bindings.
+        if (
+            self.backup_view
+            and len(self.screen_stack) == 1
+            and event.key in {"a", "d", "u", "r", "enter", "B", "R", "F"}
+        ):
+            action = {
+                "a": "backup_activate", "enter": "backup_activate",
+                "d": "backup_download", "u": "backup_upload", "r": "backup_rename",
+                "B": "backup_local", "R": "backup_restore_local", "F": "backup_factory",
+            }[event.key]
+            getattr(self, f"action_{action}")()
+            event.stop()
+            event.prevent_default()
+            return
+        # With the device faceplate focused, 1-9 switch the project shown.
+        if (
+            self.focus_pane == "device"
+            and len(self.screen_stack) == 1
+            and event.key in {str(d) for d in range(1, MAX_PROJECTS + 1)}
+        ):
+            self.pad_view.project = int(event.key)
+            self.pad_view.cursor = 0
+            self._pad_request()
+            event.stop()
+            event.prevent_default()
+            return
+        if event.key not in {"up", "down", "enter", "left", "right", "home", "end"}:
             return
         # Don't intercept keys when a modal is active
         if len(self.screen_stack) > 1:
             return
-        if event.key == "enter" and self.moving_src is not None:
-            self.action_view_details()
-            event.stop()
-            event.prevent_default()
-            return
+        if self.focus_pane != "library":
+            return  # device panel widget bindings handle its keys
         try:
             table = self.query_one("#slots", DataTable)
         except Exception:
@@ -412,15 +607,31 @@ class TUIApp(App[None]):
         if self.focused is not table:
             return
         if event.key == "enter":
-            self.action_view_details()
+            if self.moving_src is not None or self.copying_src is not None:
+                self.action_view_details()
+            else:
+                self.action_rename()
         elif event.key == "up":
             self.action_cursor_up()
-        else:
+        elif event.key == "down":
             self.action_cursor_down()
+        elif event.key == "left":
+            self.action_tab_prev()
+        elif event.key == "right":
+            self.action_tab_next()
+        elif event.key == "home":
+            self.action_first_row()
+        elif event.key == "end":
+            self.action_last_row()
         event.stop()
         event.prevent_default()
 
     def _current_slot(self) -> int:
+        if self.focus_pane == "device":
+            pad = self.pad_view.cursor_pad()
+            if pad and pad.get("slot"):
+                return int(pad["slot"])
+            return max(1, self.state.selected_slot)
         if self._folded_regions:
             # When folds are active the table row index no longer equals slot - 1.
             # Use the state's authoritative selected_slot instead.
@@ -430,6 +641,12 @@ class TUIApp(App[None]):
             row = int(table.cursor_row)
         except Exception:
             row = self.state.selected_slot - 1
+        # Map through visible rows (tab range + folds)
+        if 0 <= row < len(self._visible_rows):
+            item = self._visible_rows[row]
+            if isinstance(item, SlotRow):
+                return item.slot
+            return item.start_slot
         return max(1, row + 1)
 
     def _queue_request(self, request: actions.WorkerRequest) -> None:
@@ -454,6 +671,15 @@ class TUIApp(App[None]):
         kind = event.kind
         payload = event.payload
 
+        if kind == "pad_map":
+            self._on_pad_map(cast(dict, payload))
+            return
+
+        if kind == "project_activated":
+            self._pad_render()
+            self._update_backup_panel()
+            return
+
         if kind == "busy":
             if str(payload.get("op", "")) == "waveform":
                 self._waveform_precalc_active = True
@@ -472,7 +698,8 @@ class TUIApp(App[None]):
             self.state.set_busy(False, "IDLE")
             self._progress_current = 0
             self._progress_total = 0
-            self._update_status("IDLE")
+            # Keep the last OK/Error result visible instead of a bare IDLE.
+            self._update_status(self.state.last_result or "IDLE")
             return
 
         if kind == "inventory":
@@ -583,7 +810,11 @@ class TUIApp(App[None]):
 
         if kind == "success":
             self._device_online = True
-            self._log(f"OK: {payload.get('message', '')}")
+            msg = str(payload.get("message", ""))
+            self._log(f"OK: {msg}")
+            self.state.last_result = f"OK: {msg}"
+            if not self.state.busy:
+                self._update_status(self.state.last_result)
             return
 
         if kind == "error":
@@ -591,8 +822,12 @@ class TUIApp(App[None]):
             self.state.set_busy(False, "Error")
             msg = str(payload.get("message", "Unknown error"))
             self.state.last_error = msg
-            self._update_status(f"Error: {msg}")
+            self.state.last_result = f"Error: {msg}"
             self._log(f"ERROR: {msg}")
+            self.pad_view.loading = False
+            self.pad_view.error = msg
+            self._pad_render()
+            self._update_status(f"Error: {msg}")
             return
 
         if kind == "progress":
@@ -642,46 +877,78 @@ class TUIApp(App[None]):
     _DEVICE_ACTIONS = frozenset({
         "download", "upload", "copy", "start_move", "rename",
         "squash", "optimize", "optimize_all", "delete", "audition", "refresh",
+        "backup_all", "restore_all", "clean_device",
+        "assign_to_pad", "pad_upload", "pad_clear", "pad_audition", "pad_map",
+        "backup_activate", "backup_download", "backup_upload", "backup_rename",
     })
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        # Quit must always work (even with a modal open), so the pinned
+        # `q Quit` in the key bar is never a dead key.
+        if action == "quit":
+            return True
         if len(self.screen_stack) > 1:
             return False
+        if self.backup_view and action not in {
+            "quit", "cancel", "backup_view", "cursor_up", "cursor_down",
+            "toggle_logs", "help", "refresh", "toggle_focus",
+        }:
+            return False
         if self.state.busy and action in self._DEVICE_ACTIONS:
-            self._log("Busy — wait for current operation to finish")
+            msg = "Busy — wait for current operation to finish"
+            self._log(msg)
+            self.state.set_busy(True, msg)
+            self._update_status(msg)
             return False
         return True
 
-    def get_bindings(self) -> list[Binding]:
-        if self.moving_src is not None:
-            return [
-                Binding("enter", "view_details", "Drop / Swap"),
-                Binding("escape", "cancel_move", "Cancel Move"),
-            ]
-        if self.copying_src is not None:
-            return [
-                Binding("enter", "view_details", "Paste"),
-                Binding("escape", "cancel_copy", "Cancel Copy"),
-            ]
-        return super().get_bindings()  # pylint: disable=no-member
-
     def action_cancel(self) -> None:
-        if self.copying_src is not None:
+        if self.backup_view:
+            self.action_backup_view()
+        elif self.copying_src is not None:
             self.action_cancel_copy()
         elif self.moving_src is not None:
             self.action_cancel_move()
+        elif self.focus_pane == "device":
+            self.action_toggle_focus()
         elif self.state.selected_slots:
             prev = set(self.state.selected_slots)
             self.state.selected_slots.clear()
             self._update_selection_display(prev)
             self._update_status(self.state.status)
 
+    def _lcd_slot(self) -> int:
+        """Slot shown on the device LCD: the active pad's sample if assigned,
+        otherwise the library's selected row (official tool shows the active
+        pad's sample in SOUND EDIT)."""
+        pad = self.pad_view.cursor_pad()
+        if pad and pad.get("slot"):
+            return int(pad["slot"])
+        return max(1, self.state.selected_slot)
+
     def _update_details(self, slot: int) -> None:
+        """Update the LCD status line: [A] 5 001 kick 0.5S 44.0KB (official style)."""
         slot = max(1, min(slot, len(self.state.slots)))
-        self.state.selected_slot = slot
+        if self.focus_pane == "library":
+            self.state.selected_slot = slot
         row = self.state.slots[slot]
         details = self.state.details_by_slot.get(slot)
-        self.query_one("#details", DetailsWidget).set_slot(slot, row, details)
+        lcd = self.query_one("#lcd", LcdWidget)
+        mode = "SOUND EDIT" if details else "MULTI VIEW"
+        lcd.set_mode(mode)
+        g = GROUP_LABELS[self.pad_view.group_idx] if self.pad_view.group_idx < len(GROUP_LABELS) else "A"
+        key = KEYPAD_KEYS.get(self.pad_view.cursor + 1, "?")
+        if row.exists:
+            sr = row.samplerate or MAX_SAMPLE_RATE
+            ch = max(row.channels, 1)
+            dur = row.size_bytes / (sr * ch * 2) if row.size_bytes else 0.0
+            from .tool_widgets import fmt_dur
+            status = f"[{g}] {key} {slot:03d} {row.name} {fmt_dur(dur)} {fmt_size(row.size_bytes)}"
+        else:
+            status = f"[{g}] {key} {slot:03d} (empty)"
+        lcd.set_status(status)
+        proj = self.pad_view.project or 1
+        self.query_one("#project", Static).update(f"project {proj:02d} ▾")
 
     def _start_spinner(self) -> None:
         if self._spinner_timer is None:
@@ -720,20 +987,18 @@ class TUIApp(App[None]):
         n_folds = len(self._folded_regions)
         fold_suffix = f"  [{n_folds} folded]" if n_folds else ""
         logs_suffix = "" if self._logs_visible else "  logs:hidden"
-        total_bytes = sum(row.size_bytes for row in self.state.slots.values() if row.exists)
-        max_bytes = 64 * 1024 * 1024
-        used_pct = int(100 * total_bytes / max_bytes) if max_bytes else 0
-        mem_suffix = f"  {Sample.format_size(total_bytes)}/64.00M ({used_pct}%)"
         wf_suffix = "  ⟳ waveforms" if self._waveform_precalc_active and not is_active else ""
         debug_suffix = ""
         if self._debug_logger and self._debug_logger.path:
             debug_suffix = f"  debug={self._debug_logger.path.name}"
+        tab_label, tab_lo, tab_hi = LIBRARY_TABS[self.tab_idx % len(LIBRARY_TABS)]
+        tab_suffix = f"  [{tab_label} {tab_lo:03d}-{tab_hi:03d}]"
 
         progress_bar = ""
         if self.state.busy and self._progress_total > 2:
             progress_bar = f"  {_render_progress_bar(self._progress_current, self._progress_total)}"
 
-        left = f"{state_text}{progress_bar}{sel_suffix}{mem_suffix}{fold_suffix}{logs_suffix}{debug_suffix}{wf_suffix}"
+        left = f"{state_text}{progress_bar}{sel_suffix}{tab_suffix}{fold_suffix}{logs_suffix}{debug_suffix}{wf_suffix}"
         right = f"{self.device_name or 'EP-133'} {circle}"
 
         from textual.css.query import NoMatches
@@ -747,6 +1012,36 @@ class TUIApp(App[None]):
                 status_bar.add_class("active")
             elif self._device_online is False:
                 status_bar.add_class("error")
+        except NoMatches:
+            pass
+        self._update_topbar()
+        self._update_libhead()
+
+    def _update_topbar(self) -> None:
+        """Top connection bar: EP TOOL version left, USB status right."""
+        from textual.css.query import NoMatches
+        try:
+            if self._device_online is True:
+                usb = f"USB 🟢 {self.device_name or 'EP-133'}"
+            elif self._device_online is False:
+                usb = f"USB 🔴 {self.device_name or 'EP-133'}"
+            else:
+                usb = "USB ⚪ please connect!"
+            if self.state.busy:
+                usb += " ⇅"
+            self.query_one("#topbar_right", Static).update(usb)
+        except NoMatches:
+            pass
+
+    def _update_libhead(self) -> None:
+        """Library header: sample library + storage pie + used + count + TX/RX."""
+        from textual.css.query import NoMatches
+        try:
+            total_bytes = sum(row.size_bytes for row in self.state.slots.values() if row.exists)
+            used = sum(1 for row in self.state.slots.values() if row.exists)
+            self.query_one("#libhead", LibHead).set_stats(
+                total_bytes, used, active=self.state.busy or self._waveform_precalc_active
+            )
         except NoMatches:
             pass
 
@@ -771,6 +1066,10 @@ class TUIApp(App[None]):
             "delete": "delete",
             "bulk_delete": "delete",
             "batch_upload": "upload",
+            "pad_map": "load pad map",
+            "activate_project": "activate project",
+            "backup_all": "backup entire device",
+            "restore_all": "restore entire device",
             "squash": "squash",
             "optimize": "optimize",
             "optimize_all": "optimize",
@@ -976,6 +1275,174 @@ class TUIApp(App[None]):
     def action_refresh(self) -> None:
         self._queue_request(actions.refresh_inventory())
 
+    # --- pad view (replaces the slot table; everything else stays) ---
+
+    # --- device faceplate (left panel, always visible) ---
+
+    def action_toggle_focus(self) -> None:
+        """Tab: switch focus between the sample library and the device pads."""
+        if self.backup_view:
+            return
+        self.focus_pane = "device" if self.focus_pane == "library" else "library"
+        if self.focus_pane == "device":
+            self.query_one("#pads", PadGridWidget).focus()
+        else:
+            self.query_one("#slots", DataTable).focus()
+        self.query_one("#keybar", KeyBar).set_mode(self.focus_pane)
+        self.refresh_bindings()
+        self._update_status(self.state.status)
+
+    def _pad_request(self) -> None:
+        self.pad_view.loading = True
+        self.pad_view.error = None
+        self._pad_render()
+        self._queue_request(actions.pad_map(self.pad_view.project))
+
+    def _pad_render(self) -> None:
+        self.query_one("#pads", PadGridWidget).set_view(
+            self.pad_view, self.state.slots, self.state.selected_slots
+        )
+        self.query_one("#groups", GroupsRow).set_active(self.pad_view.group_idx)
+        self.query_one("#tabs", TabsStrip).set_current(self.tab_idx)
+        proj = self.pad_view.project or 1
+        self.query_one("#project", Static).update(f"project {proj:02d} ▾")
+        self._update_status(self.state.status)
+
+    def _pad_sync_lcd(self) -> None:
+        """LCD shows the active pad's sample (SOUND EDIT), like the official tool."""
+        slot = self._lcd_slot()
+        self._update_details(slot)
+        self._ensure_waveform(slot)
+
+    def _on_pad_map(self, payload: dict[str, Any]) -> None:
+        pv = self.pad_view
+        pv.loading = False
+        pv.error = None
+        pv.project = int(payload.get("project") or pv.project or 1)
+        pv.projects = [int(p) for p in payload.get("projects") or []]
+        pv.pad_map = payload.get("pad_map") or {}
+        pv.slot_names = pv.merged_names(payload.get("slot_names") or {}, self.state.slots)
+        if pv.group_idx >= len(GROUP_LABELS):
+            pv.group_idx = 0
+        # orange dots in the library = slots assigned in the shown project
+        self._assigned_slots = {
+            int(p.get("slot"))
+            for g in (pv.pad_map.get("groups") or [])
+            for p in (g.get("pads") or [])
+            if p.get("slot")
+        }
+        self._pad_render()
+        self._pad_sync_lcd()
+        self._update_table_rows(self._assigned_slots)
+        self._update_backup_panel()
+
+    def _pad_after_move(self) -> None:
+        self._pad_render()
+        self._pad_sync_lcd()
+
+    def action_pad_next_group(self) -> None:
+        self.pad_view.set_group(self.pad_view.group_idx + 1)
+        self._pad_after_move()
+
+    def action_pad_prev_group(self) -> None:
+        self.pad_view.set_group(self.pad_view.group_idx - 1)
+        self._pad_after_move()
+
+    def action_pad_cursor_left(self) -> None:
+        self.pad_view.move_left()
+        self._pad_after_move()
+
+    def action_pad_cursor_right(self) -> None:
+        self.pad_view.move_right()
+        self._pad_after_move()
+
+    def action_pad_cursor_up(self) -> None:
+        self.pad_view.move_up()
+        self._pad_after_move()
+
+    def action_pad_cursor_down(self) -> None:
+        self.pad_view.move_down()
+        self._pad_after_move()
+
+    def action_pad_back(self) -> None:
+        if self.focus_pane == "device":
+            self.action_toggle_focus()
+
+    def action_pad_refresh(self) -> None:
+        self._pad_request()
+
+    def action_pad_audition(self) -> None:
+        """Enter on the faceplate: play the pad under the cursor."""
+        pad = self.pad_view.cursor_pad()
+        slot = int(pad.get("slot") or 0) if pad else 0
+        if not slot:
+            return
+        row = self.state.slots.get(slot)
+        sr = (row.samplerate if row else 0) or MAX_SAMPLE_RATE
+        ch = max(row.channels, 1) if row else 1
+        duration_s = row.size_bytes / (sr * ch * 2) if row and row.size_bytes > 0 else 0.0
+        duration_s = self._perceptual_duration(slot, duration_s)
+        self._queue_request(actions.audition(slot, duration_s=duration_s))
+
+    @work
+    async def action_pad_upload(self) -> None:
+        """u on the faceplate: pick file(s), upload to free slots, assign the
+        first to the pad under the cursor (official: drop files on a pad)."""
+        files = await pick_files(self, force_modal=self.alt_file_picker)
+        if not files:
+            return
+        project = int(self.pad_view.project or 0)
+        if not project:
+            self._log("No project shown — press 1-9 to pick one first")
+            return
+        cursor_slot = self._current_slot()
+        free = [s for s in range(cursor_slot, 1000) if not self.state.slots.get(s, SlotRow(s)).exists]
+        if not free:
+            self._log(f"No free slots from slot {cursor_slot:03d}")
+            return
+        if len(free) < len(files):
+            self._log(f"Not enough free slots: need {len(files)}, found {len(free)} from slot {cursor_slot:03d}")
+            files = files[: len(free)]
+        pairs = list(zip(files, free))
+        self._queue_request(actions.batch_upload(pairs))
+        self._queue_request(
+            actions.assign_pads(
+                project,
+                [(self.pad_view.group_idx, self.pad_view.cursor + 1, free[0])],
+            )
+        )
+
+    def action_pad_assign_slot(self) -> None:
+        """a: assign the library's selected (or current) slot to the pad under
+        the cursor (official: shift+click assigns the selected sample)."""
+        project = int(self.pad_view.project or 0)
+        if not project:
+            self._log("No project shown — press 1-9 to pick one first")
+            return
+        slots = sorted(self.state.selected_slots) or [self._current_slot()]
+        self._queue_request(
+            actions.assign_pads(
+                project,
+                [(self.pad_view.group_idx, self.pad_view.cursor + 1, slots[0])],
+            )
+        )
+        self._log(
+            f"Assign slot {slots[0]:03d} -> pad "
+            f"{GROUP_LABELS[self.pad_view.group_idx]}{self.pad_view.cursor + 1} (project {project})"
+        )
+
+    def action_assign_to_pad(self) -> None:
+        self.action_pad_assign_slot()
+
+    def action_pad_clear(self) -> None:
+        """x on the faceplate: clear the pad under the cursor."""
+        project = int(self.pad_view.project or 0)
+        if not project:
+            return
+        self._queue_request(
+            actions.assign_pads(project, [(self.pad_view.group_idx, self.pad_view.cursor + 1, None)])
+        )
+
     def action_view_details(self) -> None:
         if self.moving_src is not None:
             src = self.moving_src
@@ -1005,11 +1472,13 @@ class TUIApp(App[None]):
             return
 
         slot = self._current_slot()
+        # Render cached details immediately, then refresh from the device:
+        # Enter must visibly load the slot's details even when they are already
+        # cached (the inventory preload fills details_by_slot for every slot).
         if slot in self.state.details_by_slot:
             self._update_details(slot)
             self._ensure_waveform(slot)
-        else:
-            self._queue_request(actions.fetch_details(slot))
+        self._queue_request(actions.fetch_details(slot))
 
     def action_select_expr(self) -> None:
         n = len(self.state.selected_slots)
@@ -1099,14 +1568,21 @@ class TUIApp(App[None]):
             self.state.selected_slots.add(slot)
         
         self._update_selection_display(prev)
+        self._pad_render()
         self._update_status(self.state.status)
 
         # Move down only when toggled on.
-        if not was_selected:
+        if not was_selected and self.focus_pane == "library":
             table = self.query_one("#slots", DataTable)
             table.action_cursor_down()
 
     def action_cursor_down(self) -> None:
+        if self.backup_view:
+            self.action_backup_down()
+            return
+        if self.focus_pane == "device":
+            self.action_pad_cursor_down()
+            return
         table = self.query_one("#slots", DataTable)
         if table.row_count <= 0:
             return
@@ -1119,6 +1595,12 @@ class TUIApp(App[None]):
             table.action_cursor_down()
 
     def action_cursor_up(self) -> None:
+        if self.backup_view:
+            self.action_backup_up()
+            return
+        if self.focus_pane == "device":
+            self.action_pad_cursor_up()
+            return
         table = self.query_one("#slots", DataTable)
         if table.row_count <= 0:
             return
@@ -1156,6 +1638,158 @@ class TUIApp(App[None]):
         step = max(1, table.size.height // 2)
         new_row = max(0, table.cursor_row - step)
         table.move_cursor(row=new_row, animate=False)
+
+    # --- library tabs (official tool: KICK..SFX, 100 slots each) ---
+
+    def _switch_tab(self, delta: int) -> None:
+        self.tab_idx = (self.tab_idx + delta) % len(LIBRARY_TABS)
+        lo, hi = self._tab_range()
+        self.state.selected_slot = clamp(self.state.selected_slot, lo, hi)
+        self._refresh_table()
+        self.query_one("#tabs", TabsStrip).set_current(self.tab_idx)
+        label, _, _ = LIBRARY_TABS[self.tab_idx]
+        self._update_status(f"Tab {label} ({lo:03d}-{hi:03d})")
+
+    def action_tab_prev(self) -> None:
+        if self.focus_pane == "device":
+            self.action_pad_prev_group()
+            return
+        self._switch_tab(-1)
+
+    def action_tab_next(self) -> None:
+        if self.focus_pane == "device":
+            self.action_pad_next_group()
+            return
+        self._switch_tab(1)
+
+    def action_first_row(self) -> None:
+        table = self.query_one("#slots", DataTable)
+        if table.row_count > 0:
+            table.move_cursor(row=0, animate=False)
+
+    def action_last_row(self) -> None:
+        table = self.query_one("#slots", DataTable)
+        if table.row_count > 0:
+            table.move_cursor(row=table.row_count - 1, animate=False)
+
+    # --- backup & restore screen (official tool's bottom-right button) ---
+
+    def action_backup_view(self) -> None:
+        """b: toggle the right panel between sample library and backup & restore."""
+        self.backup_view = not self.backup_view
+        libhead = self.query_one("#libhead")
+        libbody = self.query_one("#libbody")
+        backup = self.query_one("#backup", BackupPanel)
+        if self.backup_view:
+            libhead.display = False
+            libbody.display = False
+            backup.display = True
+            if not self.pad_view.projects:
+                self._queue_request(actions.pad_map(self.pad_view.project))
+            self.query_one("#keybar", KeyBar).set_mode("backup")
+            self._update_backup_panel()
+        else:
+            libhead.display = True
+            libbody.display = True
+            backup.display = False
+            self.query_one("#keybar", KeyBar).set_mode(self.focus_pane)
+            self._update_status(self.state.status)
+        self.refresh_bindings()
+
+    def _backup_project(self) -> int:
+        projects = self.pad_view.projects or list(range(1, MAX_PROJECTS + 1))
+        if not projects:
+            return 1
+        return projects[clamp(self._backup_cursor, 0, len(projects) - 1)]
+
+    def _update_backup_panel(self) -> None:
+        try:
+            self.query_one("#backup", BackupPanel).set_view(
+                self.pad_view.projects or list(range(1, MAX_PROJECTS + 1)),
+                self.pad_view.project,
+                self._backup_cursor,
+                self.pad_view.error,
+            )
+        except Exception:
+            pass
+
+    def action_backup_up(self) -> None:
+        self._backup_cursor = max(0, self._backup_cursor - 1)
+        self._update_backup_panel()
+
+    def action_backup_down(self) -> None:
+        n = len(self.pad_view.projects or list(range(1, MAX_PROJECTS + 1)))
+        self._backup_cursor = min(n - 1, self._backup_cursor + 1)
+        self._update_backup_panel()
+
+    def action_backup_activate(self) -> None:
+        self._queue_request(actions.activate_project(self._backup_project()))
+
+    def action_backup_download(self) -> None:
+        p = self._backup_project()
+        self.push_screen(
+            TextInputModal(
+                title=f"Download project {p} (TAR)",
+                placeholder="Output path",
+                initial=f"project_{p}.tar",
+            ),
+            callback=lambda path: path and self._queue_request(actions.download_project(p, path)),
+        )
+
+    @work
+    async def action_backup_upload(self) -> None:
+        files = await pick_files(self, force_modal=self.alt_file_picker)
+        if not files:
+            return
+        p = self._backup_project()
+        self.push_screen(
+            ConfirmModal(f"Replace project {p} on the device with '{files[0].name}' and reload it?"),
+            callback=lambda ok: ok and self._queue_request(actions.put_project(p, str(files[0]))),
+        )
+
+    def action_backup_rename(self) -> None:
+        p = self._backup_project()
+        self.push_screen(
+            TextInputModal(
+                title=f"Rename project {p}",
+                placeholder="New project name",
+                initial=f"project {p}",
+            ),
+            callback=lambda name: name and self._queue_request(actions.rename_project(p, name)),
+        )
+
+    def action_backup_local(self) -> None:
+        default_dir = time.strftime("ep133-backup-%Y%m%d-%H%M%S")
+        self.push_screen(
+            TextInputModal(
+                title="backup local: save all samples and projects to a directory",
+                placeholder="Output directory",
+                initial=default_dir,
+            ),
+            callback=lambda path: path and self._queue_request(actions.backup_all(path)),
+        )
+
+    def action_backup_restore_local(self) -> None:
+        self.push_screen(
+            TextInputModal(
+                title="restore local: restore samples and projects from a backup directory",
+                placeholder="Backup directory (from b / get-all)",
+                initial="ep133-backup",
+            ),
+            callback=self._on_restore_all_modal,
+        )
+
+    def action_backup_factory(self) -> None:
+        if not self.factory_tar:
+            self._log("No --factory-tar given; start the TUI with --factory-tar TAR to enable restore factory")
+            return
+        self.push_screen(
+            ConfirmModal(
+                "restore factory: permanently erase all content and overwrite with "
+                f"factory content ('{self.factory_tar}')? Really sure?"
+            ),
+            callback=lambda ok: ok and self._queue_request(actions.apply_factory_tar(self.factory_tar)),
+        )
 
     def _format_selection_expr(self) -> str:
         if not self.state.selected_slots:
@@ -1241,6 +1875,7 @@ class TUIApp(App[None]):
                 callback=lambda path: self._on_download_modal(slot, path),
             )
 
+    @work
     async def action_upload(self) -> None:
         cursor_slot = self._current_slot()
         files = await pick_files(self, force_modal=self.alt_file_picker)
@@ -1323,6 +1958,42 @@ class TUIApp(App[None]):
         if path:
             self._queue_request(actions.download(slot, path))
 
+    def action_backup_all(self) -> None:
+        default_dir = time.strftime("ep133-backup-%Y%m%d-%H%M%S")
+        self.push_screen(
+            TextInputModal(
+                title="Backup entire device",
+                placeholder="Output directory",
+                initial=default_dir,
+            ),
+            callback=self._on_backup_all_modal,
+        )
+
+    def _on_backup_all_modal(self, path: str | None) -> None:
+        if path:
+            self._queue_request(actions.backup_all(path))
+
+    def action_restore_all(self) -> None:
+        self.push_screen(
+            TextInputModal(
+                title="Restore entire device",
+                placeholder="Backup directory (from b / get-all)",
+                initial="ep133-backup",
+            ),
+            callback=self._on_restore_all_modal,
+        )
+
+    def _on_restore_all_modal(self, path: str | None) -> None:
+        if not path:
+            return
+        self.push_screen(
+            ConfirmModal(
+                f"Restore ALL files from '{path}' onto the device? "
+                "Existing slots and projects may be overwritten."
+            ),
+            callback=lambda ok: ok and self._queue_request(actions.restore_all(path)),
+        )
+
     def _on_rename_modal(self, slot: int, new_name: str | None) -> None:
         if new_name:
             self._queue_request(actions.rename(slot, new_name))
@@ -1385,6 +2056,35 @@ class TUIApp(App[None]):
         if confirmed:
             self.state.selected_slots = set()
             self._queue_request(actions.bulk_delete(slots))
+
+    def action_clean_device(self) -> None:
+        slots = sorted(s for s, row in self.state.slots.items() if row.exists)
+        n = len(slots)
+        tar_note = f" Factory TAR '{self.factory_tar}' is uploaded to every project." if self.factory_tar else ""
+        if slots:
+            msg = (
+                f"Clean ENTIRE device? This deletes ALL {n} sample{'s' if n != 1 else ''} "
+                f"(slots {slots[0]:03d}–{slots[-1]:03d}) AND resets all projects "
+                f"(clears every pad, restores default names, activates project 1).{tar_note} Really sure?"
+            )
+        else:
+            msg = (
+                "Clean ENTIRE device? No samples present — resets all projects "
+                f"(clears every pad, restores default names, activates project 1).{tar_note} Really sure?"
+            )
+        self.push_screen(
+            ConfirmModal(msg),
+            callback=lambda ok: self._on_clean_device_confirm(slots, ok),
+        )
+
+    def _on_clean_device_confirm(self, slots: list[int], confirmed: bool) -> None:
+        if confirmed:
+            self.state.selected_slots = set()
+            self._queue_request(actions.reset_projects())
+            if self.factory_tar:
+                self._queue_request(actions.apply_factory_tar(self.factory_tar))
+            if slots:
+                self._queue_request(actions.bulk_delete(slots))
 
     def action_squash(self) -> None:
         selected = sorted(self.state.selected_slots)

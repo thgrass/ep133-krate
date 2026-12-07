@@ -170,6 +170,10 @@ def test_device_actions_blocked_while_busy(monkeypatch):
         app = TUIApp(device_name="EP-133", debug=False)
         async with app.run_test() as pilot:
             _make_ready(app)
+            # Let the async RowHighlighted (waveform request) settle first,
+            # so `before` captures every request queued so far.
+            await pilot.pause()
+            await pilot.pause()
             before = list(_request_ops(app))
             app.state.set_busy(True, "Running refresh_inventory...")
             await pilot.press("backspace")
@@ -198,6 +202,11 @@ def test_inventory_enriched_event_updates_name(monkeypatch):
             )
             assert app.state.slots[1].name == "afterparty kick"
             assert app.state.slots[1].channels == 1
+            # The LCD #lcd_status line (official-style "[A] 7 001 name ...")
+            # shows the hydrated name instead of the old details pane.
+            lcd_status = str(app.query_one("#lcd_status", Static).render())
+            assert "001" in lcd_status
+            assert "afterparty kick" in lcd_status
 
     asyncio.run(_run())
 
@@ -550,7 +559,9 @@ def test_cursor_up_wraps_from_first_to_last_slot(monkeypatch):
             await pilot.pause()
 
             assert table.cursor_row == table.row_count - 1
-            assert app.state.selected_slot == 999
+            # The library shows one tab at a time (KICK 1-99 active by
+            # default), so wrapping lands on the tab's last slot, not 999.
+            assert app.state.selected_slot == 99
 
     asyncio.run(_run())
 
@@ -583,16 +594,16 @@ def test_cursor_keys_move_one_row_in_middle(monkeypatch):
         async with app.run_test() as pilot:
             _make_ready(app)
             table = app.query_one("#slots", DataTable)
-            table.move_cursor(row=500, animate=False)
+            table.move_cursor(row=50, animate=False)
             await pilot.pause()
 
             await pilot.press("up")
             await pilot.pause()
-            assert table.cursor_row == 499
+            assert table.cursor_row == 49
 
             await pilot.press("down")
             await pilot.pause()
-            assert table.cursor_row == 500
+            assert table.cursor_row == 50
 
     asyncio.run(_run())
 
@@ -606,15 +617,18 @@ def test_log_view_toggle_hides_and_preserves_lines(monkeypatch):
             _make_ready(app)
             logs = app.query_one("#logs", _LogView)
 
+            # Single-screen layout: the log pane starts hidden.
+            assert logs.has_class("hidden")
+
             app._log("line-a")
             await pilot.pause()
             before = len(logs.text.splitlines())
             assert before >= 1
-            assert not logs.has_class("hidden")
 
+            # l reveals the pane without losing lines
             await pilot.press("l")
             await pilot.pause()
-            assert logs.has_class("hidden")
+            assert not logs.has_class("hidden")
             assert len(logs.text.splitlines()) == before
 
             app._log("line-b")
@@ -622,6 +636,13 @@ def test_log_view_toggle_hides_and_preserves_lines(monkeypatch):
             mid = len(logs.text.splitlines())
             assert mid == before + 1
 
+            # l hides again, preserving the lines
+            await pilot.press("l")
+            await pilot.pause()
+            assert logs.has_class("hidden")
+            assert len(logs.text.splitlines()) == mid
+
+            # l shows again with all lines intact
             await pilot.press("l")
             await pilot.pause()
             assert not logs.has_class("hidden")
@@ -652,16 +673,68 @@ def test_log_toggle_does_not_break_table_navigation(monkeypatch):
     asyncio.run(_run())
 
 
-def test_enter_key_triggers_details_request(monkeypatch):
+def test_enter_key_opens_rename_modal(monkeypatch):
+    """New single-screen layout: Enter in library focus opens the rename
+    TextInputModal. It no longer queues fetch_details — slot details are
+    shown on the LCD #lcd_status line instead of a details pane."""
     monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
 
     async def _run():
         app = TUIApp(device_name="EP-133", debug=False)
         async with app.run_test() as pilot:
             _make_ready(app)
+            await pilot.pause()
+            await pilot.pause()
             before = list(_request_ops(app))
 
             await pilot.press("enter")
+            await pilot.pause()
+
+            assert isinstance(app.screen, TextInputModal)
+            assert _request_ops(app) == before  # opening the modal queues nothing
+            app.screen.dismiss("renamed sample")
+            await pilot.pause()
+
+            after = _request_ops(app)
+            assert after[-1] == "rename"
+            assert "fetch_details" not in after
+
+    asyncio.run(_run())
+
+
+def test_view_details_refreshes_details_even_when_cached(monkeypatch):
+    """Regression: the inventory preload fills details_by_slot for every slot,
+    so a cached slot must still trigger a fetch on the details path (not a
+    visible no-op). In the new layout Enter is rename; the details refresh
+    lives in action_view_details (the move/copy drop path)."""
+    monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
+
+    async def _run():
+        app = TUIApp(device_name="EP-133", debug=False)
+        async with app.run_test() as pilot:
+            _make_ready(app)
+            app._handle_event(
+                WorkerEvent(
+                    kind="details",
+                    payload={
+                        "slot": 1,
+                        "details": {
+                            "name": "001.pcm",
+                            "size_bytes": 1200,
+                            "channels": 1,
+                            "samplerate": 44100,
+                            "duration": 0.01,
+                            "is_empty": False,
+                        },
+                    },
+                )
+            )
+            assert 1 in app.state.details_by_slot
+            await pilot.pause()
+            await pilot.pause()
+            before = list(_request_ops(app))
+
+            app.action_view_details()
             await pilot.pause()
 
             after = _request_ops(app)
@@ -680,7 +753,8 @@ def test_enter_drops_in_move_mode(monkeypatch):
             _make_ready(app)
             before = list(_request_ops(app))
 
-            await pilot.press("m")
+            # M (shift+m) starts move mode on the occupied cursor slot (001)
+            await pilot.press("M")
             await pilot.pause()
             await pilot.press("j")
             await pilot.pause()
@@ -695,7 +769,9 @@ def test_enter_drops_in_move_mode(monkeypatch):
     asyncio.run(_run())
 
 
-def test_space_select_moves_down_only_on_toggle_on(monkeypatch):
+def test_mark_key_moves_down_only_on_toggle_on(monkeypatch):
+    """m (Mark) toggles selection of the cursor slot and advances the cursor
+    only when the slot is toggled ON."""
     monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
 
     async def _run():
@@ -706,19 +782,19 @@ def test_space_select_moves_down_only_on_toggle_on(monkeypatch):
             table.move_cursor(row=10, animate=False)
             await pilot.pause()
 
-            await pilot.press("space")
+            await pilot.press("m")
             await pilot.pause()
             assert 11 in app.state.selected_slots
             assert table.cursor_row == 11
 
-            await pilot.press("space")
+            await pilot.press("m")
             await pilot.pause()
             assert 12 in app.state.selected_slots
             assert table.cursor_row == 12
 
             table.move_cursor(row=10, animate=False)
             await pilot.pause()
-            await pilot.press("space")
+            await pilot.press("m")
             await pilot.pause()
             assert 11 not in app.state.selected_slots
             assert table.cursor_row == 10
@@ -733,7 +809,7 @@ def test_escape_cancels_move_mode(monkeypatch):
         app = TUIApp(device_name="EP-133", debug=False)
         async with app.run_test() as pilot:
             _make_ready(app)
-            await pilot.press("m")
+            await pilot.press("M")
             await pilot.pause()
             assert app.moving_src is not None
 
@@ -944,6 +1020,45 @@ def test_upload_occupied_slot_aborts_on_cancel(monkeypatch):
 
             ops = _request_ops(app)
             assert "upload" not in ops
+
+    asyncio.run(_run())
+
+
+def test_upload_occupied_slot_enter_on_cancel_does_not_upload(monkeypatch):
+    """Regression: the overwrite ConfirmModal opens with Cancel focused. Pressing
+    Enter (activating the focused Cancel = "no") must NOT queue the upload —
+    previously a priority enter->ok binding made Enter confirm anyway and the
+    stored sample was overwritten."""
+    monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
+    monkeypatch.setattr("tui.app.pick_files", AsyncMock(return_value=[Path("/tmp/new.wav")]))
+
+    async def _run():
+        app = TUIApp(device_name="EP-133", debug=False)
+        async with app.run_test() as pilot:
+            _make_ready(app)
+            assert app.state.slots[1].exists
+
+            await pilot.press("u")
+            await pilot.pause()
+
+            assert isinstance(app.screen, ConfirmModal)
+            assert app.focused.id == "cancel"
+
+            await pilot.press("enter")
+            await pilot.pause()
+
+            assert not isinstance(app.screen, ConfirmModal)
+            ops = _request_ops(app)
+            assert "upload" not in ops
+
+            # Explicitly focusing Yes and pressing Enter must still confirm.
+            await pilot.press("u")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmModal)
+            await pilot.press("right")
+            await pilot.press("enter")
+            await pilot.pause()
+            assert "upload" in _request_ops(app)
 
     asyncio.run(_run())
 

@@ -30,6 +30,19 @@ from .models import (
 )
 from .types import Packed7, U14LE
 from .operations import UploadTransaction
+from .pads import (
+    PROJECTS_NODE,
+    MAX_PROJECTS,
+    GROUP_LABELS,
+    PADS_PER_GROUP,
+    PadMap,
+    PadGroup,
+    PadAssignment,
+    project_node,
+    project_from_node,
+    group_node,
+    pad_node,
+)
 
 
 def find_device() -> Optional[str]:
@@ -423,6 +436,207 @@ class EP133Client:
             page += 1
         return _parse_json_tolerant(bytes(all_bytes))
 
+    def list_projects(self) -> list[int]:
+        """List project numbers (1-9) present under /projects (node 2000)."""
+        projects = []
+        for e in self.list_directory(PROJECTS_NODE):
+            if not e.get("is_dir"):
+                continue
+            p = project_from_node(int(e.get("node_id") or 0))
+            if p is not None:
+                projects.append(p)
+        return sorted(projects)
+
+    def get_active_project(self) -> int | None:
+        """Active project number from the `active` field on /projects (node 2000)."""
+        meta = self.get_node_metadata(PROJECTS_NODE)
+        if isinstance(meta, dict) and meta.get("active") is not None:
+            try:
+                return project_from_node(int(meta["active"]))
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    def read_pad_map(
+        self,
+        project: int,
+        progress: Optional[Callable[[int, int, str], None]] = None,
+    ) -> PadMap:
+        """Read the pad -> sample assignment for one project.
+
+        Each pad node carries `sym` (sample slot) and `sample.start` /
+        `sample.end` trim points.
+        """
+        if not 1 <= project <= MAX_PROJECTS:
+            raise EP133Error(f"Project must be 1-{MAX_PROJECTS}, got {project}")
+
+        pnode = project_node(project)
+        total = len(GROUP_LABELS) * PADS_PER_GROUP + len(GROUP_LABELS) + 1
+        done = 0
+
+        def _tick(message: str) -> None:
+            nonlocal done
+            done += 1
+            if progress:
+                progress(done, total, message)
+
+        pmeta = self.get_node_metadata(pnode) or {}
+        _tick(f"project {project}")
+        pad_map = PadMap(
+            project=project,
+            node_id=pnode,
+            name=str(pmeta.get("name") or f"project {project}") if isinstance(pmeta, dict) else f"project {project}",
+        )
+
+        for g, label in enumerate(GROUP_LABELS):
+            gnode = group_node(pnode, g)
+            _tick(f"group {label}")
+            group = PadGroup(label=label, node_id=gnode)
+            for i in range(1, PADS_PER_GROUP + 1):
+                node = pad_node(gnode, i)
+                meta = self.get_node_metadata(node)
+                _tick(f"pad {label}{i}")
+                pad = PadAssignment(index=i, node_id=node)
+                if isinstance(meta, dict):
+                    sym = meta.get("sym")
+                    if sym is not None:
+                        try:
+                            slot = int(sym)
+                            pad.slot = slot if slot > 0 else None
+                        except (TypeError, ValueError):
+                            pad.slot = None
+                    if meta.get("sample.start") is not None:
+                        try:
+                            pad.start = int(meta["sample.start"])
+                        except (TypeError, ValueError):
+                            pass
+                    if meta.get("sample.end") is not None:
+                        try:
+                            pad.end = int(meta["sample.end"])
+                        except (TypeError, ValueError):
+                            pass
+                group.pads.append(pad)
+            pad_map.groups.append(group)
+
+        return pad_map
+
+    def set_pad_slot(self, project: int, group: int, index: int, slot: int | None) -> None:
+        """Assign a sample slot to a pad: sets `sym` on the pad node.
+
+        *slot* None (or 0) clears the pad. *group* is 0-3 (A-D), *index* 1-12.
+        """
+        if not 1 <= project <= MAX_PROJECTS:
+            raise EP133Error(f"Project must be 1-{MAX_PROJECTS}, got {project}")
+        if not 0 <= group < len(GROUP_LABELS):
+            raise EP133Error(f"Group must be 0-{len(GROUP_LABELS) - 1}, got {group}")
+        if not 1 <= index <= PADS_PER_GROUP:
+            raise EP133Error(f"Pad index must be 1-{PADS_PER_GROUP}, got {index}")
+        node = pad_node(group_node(project_node(project), group), index)
+        # Send only the changed key: the device treats METADATA SET as a partial
+        # JSON merge, and the official tool only ever writes minimal patches
+        # (e.g. {"sym":53}) to pad nodes.
+        self.set_node_metadata(node, {"sym": int(slot) if slot else 0})
+
+    # --- project management ---
+
+    def _validate_project(self, project: int) -> int:
+        try:
+            project = int(project)
+        except (TypeError, ValueError):
+            raise EP133Error(f"Project must be 1-{MAX_PROJECTS}, got {project!r}")
+        if not 1 <= project <= MAX_PROJECTS:
+            raise EP133Error(f"Project must be 1-{MAX_PROJECTS}, got {project}")
+        return project
+
+    def project_exists(self, project: int) -> bool:
+        return self._validate_project(project) in self.list_projects()
+
+    def set_active_project(self, project: int) -> int:
+        """Switch the active project on the device (metadata SET on /projects).
+
+        Sets `active` on node 2000 to the target project node (e.g. project 8
+        is 10000) and verifies the readback.
+        """
+        project = self._validate_project(project)
+        self.update_node_metadata(PROJECTS_NODE, {"active": project_node(project)})
+        active = self.get_active_project()
+        if active != project:
+            raise EP133Error(
+                f"Activation failed: active project reads back as {active}, expected {project}"
+            )
+        return active
+
+    def reload_project(self, project: int) -> int:
+        """Reload/activate a project after a TAR write.
+
+        A freshly written archive is not live until the device switches the
+        active project away and back (upstream project reload sequence).
+        """
+        project = self._validate_project(project)
+        if self.get_active_project() == project:
+            others = [p for p in self.list_projects() if p != project]
+            if others:
+                self.update_node_metadata(PROJECTS_NODE, {"active": project_node(others[0])})
+                self.get_node_metadata(PROJECTS_NODE)  # readback
+        return self.set_active_project(project)
+
+    def rename_project(self, project: int, new_name: str) -> None:
+        project = self._validate_project(project)
+        self.update_node_metadata(project_node(project), {"name": str(new_name)})
+
+    def download_file(
+        self,
+        file_id: int,
+        output_path,
+        cancel_check: Optional[Callable[[], bool]] = None,
+        progress: Optional[Callable[[int, int, str], None]] = None,
+    ) -> Path:
+        """Download raw bytes of any filesystem file (sample slot or project TAR)."""
+        data = self._download_data(int(file_id), cancel_check=cancel_check, progress=progress)
+        output_path = Path(output_path)
+        if output_path.is_dir():
+            output_path = output_path / f"file_{int(file_id)}.bin"
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(data)
+        # Reinitialize on exit while interrupted-transfer recovery is unverified.
+        self._initialize()
+        return output_path
+
+    def download_project(
+        self,
+        project: int,
+        output_path=None,
+        progress: Optional[Callable[[int, int, str], None]] = None,
+    ) -> Path:
+        """Download an entire project as its raw TAR archive (GET on the project node)."""
+        project = self._validate_project(project)
+        node = project_node(project)
+        if output_path is None:
+            output_path = Path(f"project_{project}.tar")
+        output_path = Path(output_path)
+        if output_path.is_dir():
+            output_path = output_path / f"project_{project}.tar"
+        return self.download_file(node, output_path, progress=progress)
+
+    def put_project(
+        self,
+        project: int,
+        tar_path,
+        progress_callback: Optional[Callable[[int, int], None]] = None,
+        reload: bool = True,
+    ) -> None:
+        """Upload a project TAR, replacing the whole project, then reload it."""
+        from .operations import ProjectUploadTransaction
+
+        project = self._validate_project(project)
+        tar_path = Path(tar_path)
+        if not tar_path.exists():
+            raise EP133Error(f"File not found: {tar_path}")
+        tx = ProjectUploadTransaction(self, tar_path, project, progress_callback)
+        tx.execute()
+        if reload:
+            self.reload_project(project)
+
     @staticmethod
     def build_upload_metadata(channels: int, samplerate: int, frames: int, pitch: float = 0) -> dict:
         meta = {
@@ -462,6 +676,16 @@ class EP133Client:
             tx.execute()
         self._initialize()
 
+    @staticmethod
+    def _status_error(op: str, status: int, payload: bytes) -> EP133Error:
+        """Build an error for a non-zero FILE status, including the device's
+        ASCII reason string when present (the packed7 body of a rejected
+        response decodes to e.g. "invalid id")."""
+        reason = payload.decode("utf-8", errors="replace").strip("\x00").strip()
+        if reason and all(32 <= ord(c) < 127 for c in reason):
+            return EP133Error(f"{op} failed: status=0x{status:02X} ({reason})")
+        return EP133Error(f"{op} failed: status=0x{status:02X}")
+
     def delete(self, slot: int) -> None:
         resp = self._send_file_request(
             DeleteRequest(slot=slot),
@@ -469,9 +693,9 @@ class EP133Client:
         )
         if not resp:
             raise EP133Error("Delete failed: no response")
-        status, _payload = resp
+        status, payload = resp
         if status != 0:
-            raise EP133Error(f"Delete failed: status=0x{status:02X}")
+            raise self._status_error("Delete", status, payload)
 
     def audition(self, slot: int) -> None:
         """Trigger on-device playback preview of the sample at slot."""
@@ -481,9 +705,9 @@ class EP133Client:
         )
         if not resp:
             raise EP133Error("Audition failed: no response")
-        status, _payload = resp
+        status, payload = resp
         if status != 0:
-            raise EP133Error(f"Audition failed: status=0x{status:02X}")
+            raise self._status_error("Audition", status, payload)
 
     def set_node_metadata(self, node_id: int, metadata: Mapping[str, Any]) -> None:
         msg = MetadataSetRequest(
@@ -497,9 +721,19 @@ class EP133Client:
         )
         if not resp:
             raise EP133Error("Metadata set failed: no response")
-        status, _payload = resp
+        status, payload = resp
         if status != 0:
-            raise EP133Error(f"Metadata set failed: status=0x{status:02X}")
+            raise self._status_error("Metadata set", status, payload)
+
+    def update_node_metadata(self, node_id: int, patch: Mapping[str, Any]) -> dict[str, Any]:
+        """Merge a metadata patch into any filesystem node and write back."""
+        current = self.get_node_metadata(int(node_id)) or {}
+        if not isinstance(current, dict):
+            current = {}
+        merged = dict(current)
+        merged.update(dict(patch))
+        self.set_node_metadata(int(node_id), merged)
+        return merged
 
     def update_slot_metadata(self, slot: int, patch: Mapping[str, Any]) -> dict[str, Any]:
         """Merge metadata patch into the slot node and write back."""
@@ -508,13 +742,7 @@ class EP133Client:
         if not entry:
             raise SlotEmptyError(f"Slot {int(slot)} is empty")
         node_id = int(entry.get("node_id") or int(slot))
-        current = self.get_node_metadata(node_id) or {}
-        if not isinstance(current, dict):
-            current = {}
-        merged = dict(current)
-        merged.update(dict(patch))
-        self.set_node_metadata(node_id, merged)
-        return merged
+        return self.update_node_metadata(node_id, patch)
 
     def rename(self, slot: int, new_name: str) -> None:
         sounds = self.list_sounds()
@@ -528,9 +756,10 @@ class EP133Client:
         slot: int,
         output_path: Optional[Path] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
+        node_entry: Optional[dict] = None,
     ) -> Path:
         from core.models import MAX_SAMPLE_RATE
-        info = self.info(slot)
+        info = self.info(slot, node_entry=node_entry)
         if info.is_empty or info.size_bytes == 0:
             raise SlotEmptyError(f"Slot {slot} is empty or has no size")
 
@@ -565,6 +794,7 @@ class EP133Client:
         self,
         slot: int,
         cancel_check: Optional[Callable[[], bool]] = None,
+        progress: Optional[Callable[[int, int, str], None]] = None,
     ) -> bytes:
         seq = 0x2E
         init_resp = self._send_file_request(
@@ -598,6 +828,8 @@ class EP133Client:
                 break
             all_data.extend(chunk)
             received += len(chunk)
+            if progress:
+                progress(received, file_info["size"], f"page {page}")
             page = (page + 1) & 0x3FFF
 
         return bytes(all_data)[: file_info["size"]]

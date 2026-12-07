@@ -36,9 +36,11 @@ def _args(**kwargs):
 class FakeClient:
     """Minimal in-memory device client for CLI tests."""
 
-    def __init__(self, sounds=None, log=None):
+    def __init__(self, sounds=None, log=None, pad_maps=None):
         self._sounds = sounds or {}
         self._log = log if log is not None else []
+        # pad_maps: {project: {(group_idx, pad_index): slot}}
+        self._pad_maps = pad_maps or {}
 
     def __enter__(self):
         return self
@@ -48,6 +50,38 @@ class FakeClient:
 
     def list_sounds(self):
         return self._sounds
+
+    def list_projects(self):
+        return sorted(self._pad_maps.keys()) or [1]
+
+    def read_pad_map(self, project, progress=None):
+        from core.pads import PadMap, PadGroup, PadAssignment
+
+        groups = []
+        for g in range(4):
+            pads = [
+                PadAssignment(index=i, node_id=0, slot=self._pad_maps.get(project, {}).get((g, i)))
+                for i in range(1, 13)
+            ]
+            groups.append(PadGroup(label="ABCD"[g], node_id=0, pads=pads))
+        return PadMap(project=project, node_id=0, groups=groups)
+
+    def set_pad_slot(self, project, group, index, slot):
+        self._log.append(("set_pad_slot", project, group, index, slot))
+
+    def update_node_metadata(self, node_id, patch):
+        self._log.append(("meta", node_id, tuple(sorted(patch.items()))))
+        return dict(patch)
+
+    def rename_project(self, project, new_name):
+        self._log.append(("rename_project", project, new_name))
+
+    def set_active_project(self, project):
+        self._log.append(("set_active_project", project))
+        return project
+
+    def put_project(self, project, tar_path, progress_callback=None, reload=True):
+        self._log.append(("put_project", project, str(tar_path)))
 
     def get(self, slot, path=None):
         if slot not in self._sounds:
@@ -300,6 +334,133 @@ def test_cmd_delete_empty_slot(monkeypatch):
     rc = cli.cmd_slots.cmd_delete(_args(slot=7), view)
 
     assert rc == 1
+    view.success.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# cmd_clean
+# ---------------------------------------------------------------------------
+
+def test_cmd_clean_deletes_all_samples_and_clears_pads(monkeypatch):
+    sounds = {
+        3: {"name": "c.pcm", "size": 300},
+        7: {"name": "snare.pcm", "size": 500},
+        42: {"name": "kick.pcm", "size": 900},
+    }
+    pad_maps = {1: {(0, 1): 7, (2, 5): 42}, 3: {(1, 12): 3}}
+    log = []
+    client = FakeClient(sounds, log, pad_maps=pad_maps)
+    monkeypatch.setattr(cli.cmd_slots, "EP133Client", lambda *a, **k: client)
+
+    view = make_view()
+    rc = cli.cmd_slots.cmd_clean(_args(), view)
+
+    assert rc == 0
+    view.success.assert_called_once()
+    assert "3" in view.success.call_args[0][0]
+    assert sorted(t[1] for t in log if t[0] == "delete") == [3, 7, 42]
+    cleared = sorted(t[1:] for t in log if t[0] == "set_pad_slot")
+    assert cleared == [(1, 0, 1, None), (1, 2, 5, None), (3, 1, 12, None)]
+    # projects are reset too: names restored, active project back to 1
+    renamed = sorted(t[1:] for t in log if t[0] == "rename_project")
+    assert renamed == [(1, "project 1"), (3, "project 3")]
+    assert ("set_active_project", 1) in log
+    view.error.assert_not_called()
+
+
+def test_cmd_clean_cancel_deletes_nothing(monkeypatch):
+    sounds = {7: {"name": "snare.pcm", "size": 500}}
+    log = []
+    client = FakeClient(sounds, log, pad_maps={1: {(0, 1): 7}})
+    monkeypatch.setattr(cli.cmd_slots, "EP133Client", lambda *a, **k: client)
+    monkeypatch.setattr(cli.cmd_slots, "confirm", lambda *a, **k: False)
+
+    view = make_view()
+    rc = cli.cmd_slots.cmd_clean(SimpleNamespace(device=None, yes=False), view)
+
+    assert rc == 0
+    assert log == []
+    view.success.assert_not_called()
+
+
+def test_cmd_clean_clears_pads_when_no_samples(monkeypatch):
+    log = []
+    client = FakeClient({}, log, pad_maps={2: {(3, 4): 9}})
+    monkeypatch.setattr(cli.cmd_slots, "EP133Client", lambda *a, **k: client)
+
+    view = make_view()
+    rc = cli.cmd_slots.cmd_clean(_args(), view)
+
+    assert rc == 0
+    view.success.assert_called_once()
+    assert [t for t in log if t[0] == "set_pad_slot"] == [("set_pad_slot", 2, 3, 4, None)]
+    assert ("set_active_project", 1) in log
+
+
+def test_cmd_clean_already_clean(monkeypatch):
+    client = FakeClient(sounds={})
+    monkeypatch.setattr(cli.cmd_slots, "EP133Client", lambda *a, **k: client)
+    monkeypatch.setattr(cli.cmd_slots, "confirm", lambda *a, **k: False)
+
+    view = make_view()
+    rc = cli.cmd_slots.cmd_clean(SimpleNamespace(device=None, yes=False), view)
+
+    assert rc == 0
+    view.info.assert_called_once()
+    view.success.assert_not_called()
+
+
+def test_cmd_clean_with_factory_tar(monkeypatch, tmp_path):
+    tar = tmp_path / "factory.tar"
+    tar.write_bytes(b"factory")
+    sounds = {7: {"name": "snare.pcm", "size": 500}}
+    log = []
+    client = FakeClient(sounds, log, pad_maps={1: {(0, 1): 7}})
+    monkeypatch.setattr(cli.cmd_slots, "EP133Client", lambda *a, **k: client)
+
+    view = make_view()
+    rc = cli.cmd_slots.cmd_clean(_args(factory_tar=str(tar)), view)
+
+    assert rc == 0
+    view.success.assert_called_once()
+    puts = [t for t in log if t[0] == "put_project"]
+    assert puts == [("put_project", 1, str(tar))]
+    assert [t for t in log if t[0] == "delete"] == [("delete", 7)]
+    assert ("set_active_project", 1) in log
+    view.error.assert_not_called()
+
+
+def test_cmd_clean_factory_tar_missing_file(monkeypatch):
+    client = FakeClient({7: {"name": "s.pcm", "size": 1}}, [])
+    monkeypatch.setattr(cli.cmd_slots, "EP133Client", lambda *a, **k: client)
+
+    view = make_view()
+    rc = cli.cmd_slots.cmd_clean(_args(factory_tar="/nonexistent/factory.tar"), view)
+
+    assert rc == 1
+    view.error.assert_called_once()
+    view.success.assert_not_called()
+
+
+def test_cmd_clean_reports_failures(monkeypatch):
+    sounds = {1: {"name": "a.pcm", "size": 10}, 2: {"name": "b.pcm", "size": 10}}
+    log = []
+    client = FakeClient(sounds, log)
+
+    def delete(slot):
+        if slot == 2:
+            raise EP133Error("boom")
+        log.append(("delete", slot))
+
+    client.delete = delete
+    monkeypatch.setattr(cli.cmd_slots, "EP133Client", lambda *a, **k: client)
+
+    view = make_view()
+    rc = cli.cmd_slots.cmd_clean(_args(), view)
+
+    assert rc == 1
+    assert [t for t in log if t[0] == "delete"] == [("delete", 1)]
+    view.error.assert_called()
     view.success.assert_not_called()
 
 

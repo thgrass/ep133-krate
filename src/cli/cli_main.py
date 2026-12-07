@@ -10,6 +10,7 @@ from .cmd_slots import (
     cmd_info,
     cmd_rename,
     cmd_delete,
+    cmd_clean,
     cmd_move,
     cmd_copy,
     cmd_squash,
@@ -17,6 +18,14 @@ from .cmd_slots import (
 )
 from .cmd_transfer import cmd_get, cmd_put
 from .cmd_system import cmd_status, cmd_audit, cmd_fs_ls
+from .cmd_pads import cmd_pads
+from .cmd_projects import (
+    cmd_projects,
+    cmd_get_project,
+    cmd_put_project,
+    cmd_get_all,
+    cmd_put_all,
+)
 from .cmd_audio import (
     cmd_optimize,
     cmd_optimize_all,
@@ -45,6 +54,7 @@ def cmd_tui(args, view: View):
         debug_log=debug_path,
         dialog_log=getattr(args, "dialog_log", None),
         alt_file_picker=getattr(args, "alt_file_picker", False),
+        factory_tar=getattr(args, "factory_tar", None),
     )
     app.run()
     return 0
@@ -81,11 +91,18 @@ def main():
         "delete": cmd_delete,
         "rm": cmd_delete,
         "remove": cmd_delete,
+        "clean": cmd_clean,
         "audition": cmd_audition,
         "play": cmd_audition,
         "optimize": cmd_optimize,
         "optimize-all": cmd_optimize_all,
         "group": cmd_group,
+        "pads": cmd_pads,
+        "projects": cmd_projects,
+        "get-project": cmd_get_project,
+        "put-project": cmd_put_project,
+        "get-all": cmd_get_all,
+        "put-all": cmd_put_all,
         "squash": cmd_squash,
         "fs-ls": cmd_fs_ls,
         "rename": cmd_rename,

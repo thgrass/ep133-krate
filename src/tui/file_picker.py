@@ -6,6 +6,7 @@ Fallback: DirectoryTreePickerModal (built-in Textual DirectoryTree, Space to
 """
 from __future__ import annotations
 
+import asyncio
 import shutil
 import subprocess
 import tempfile
@@ -36,6 +37,18 @@ class _WavTree(DirectoryTree):
 
     def filter_paths(self, paths):
         return [p for p in paths if p.is_dir() or p.suffix.lower() in _AUDIO_EXTENSIONS]
+
+    def action_toggle_node(self) -> None:
+        """Space on a file toggles selection in the parent modal; on a
+        directory it expands/collapses (Enter is bound to confirm, so Space
+        is the only way to navigate into directories)."""
+        node = self.cursor_node
+        if node is not None and node.data is not None and not node.data.path.is_dir():
+            screen = self.screen
+            if isinstance(screen, DirectoryTreePickerModal):
+                screen.action_toggle_select()
+                return
+        super().action_toggle_node()
 
     def render_label(self, node, base_style, style):
         label = super().render_label(node, base_style, style)
@@ -110,11 +123,6 @@ class DirectoryTreePickerModal(ModalScreen[list[Path] | None]):
                 yield Button("Cancel", id="cancel")
                 yield Button("Upload Selected", id="ok", variant="primary")
 
-    def on_mount(self) -> None:
-        container = self.query_one("Vertical")
-        container.styles.opacity = 0
-        container.animate("opacity", 1.0, duration=0.15, easing="out_cubic")
-
     def action_cancel(self) -> None:
         self.dismiss(None)
 
@@ -183,8 +191,17 @@ async def pick_files(
 
     Uses yazi if available (and force_modal is False); falls back to
     DirectoryTreePickerModal otherwise.  Returns [] if the user cancels.
+
+    The modal path bridges push_screen's callback through a Future instead of
+    push_screen_wait, so it works both from @work actions and plain tasks.
     """
     if not force_modal and _is_yazi_available():
         return await _pick_with_yazi(app, start_dir)
-    result = await app.push_screen_wait(DirectoryTreePickerModal(start_dir))
-    return result or []
+    future: asyncio.Future[list[Path]] = asyncio.get_running_loop().create_future()
+
+    def _done(result: list[Path] | None) -> None:
+        if not future.done():
+            future.set_result(result or [])
+
+    app.push_screen(DirectoryTreePickerModal(start_dir), callback=_done)
+    return await future

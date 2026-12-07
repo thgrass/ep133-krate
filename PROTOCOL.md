@@ -20,7 +20,10 @@ event    F0 00 20 76 33 40 40 00 05 <packed7 event body> F7
 - The 12-bit request ID is `((byte6 & 0x1F) << 7) | byte7`. Match replies by
   ID and command. Krate's `SysExCmd` names such as `DOWNLOAD = 0x7D` are
   fixed choices for byte 6. The command is byte 8 (`01` GREET, `05` FILE).
-- The reply status is a raw byte. Status `00` is success. Unsolicited events
+- The reply status is a raw byte. Status `00` is success. A non-zero status is
+  a clean rejection whose packed7 body decodes to an ASCII reason (observed:
+  `invalid id`, `invalid area`, `can only create files`, `failed to delete`);
+  Krate includes that reason in its error messages. Unsolicited events
   use the captured header above and have no reply status. Examples are
   `0A <fid:u16be>` for deletion and `03 <fid:u16be> <JSON>` for a metadata
   update. [Decoded event and reply pairs](docs/protocol-evidence.md#download-completion-and-recovery)
@@ -152,9 +155,12 @@ assign a sample slot. The pad stores its own `sample.start` and
 GET on a project file yields its TAR. A project TAR references sample
 IDs in the shared sound library. Upstream bench tests on 2.5.1 also
 replace a TAR with PUT using flags `06` and parent `2000`, then reload
-and verify the project. Krate exposes generic listing through
-`fs-ls --node 2000`. Dedicated project read, write and activation remain
-unimplemented.
+and verify the project. Krate implements all of this: generic listing
+through `fs-ls --node 2000`, plus dedicated project read/write/activation
+via `get-project`/`put-project` (`core.operations.ProjectUploadTransaction`,
+`client.download_project`/`put_project`/`set_active_project`/`reload_project`).
+A freshly written TAR is not live until the active project is switched
+away and back (`reload_project`).
 [Upstream project TAR protocol](https://github.com/kmorrill/ep-series-sysex/blob/main/docs/file-protocol.md#writing-a-project-tar), [Firmware compatibility](docs/protocol-evidence.md#firmware-changes-from-205-to-251)
 
 ## Known issues

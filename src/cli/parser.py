@@ -32,6 +32,17 @@ def validate_slot(slot) -> int:
     return slot
 
 
+def validate_project(project) -> int:
+    """Validate project number is within EP-133 range (1-9)."""
+    try:
+        project = int(project)
+    except (ValueError, TypeError):
+        raise argparse.ArgumentTypeError("Project must be an integer 1-9")
+    if not 1 <= project <= 9:
+        raise argparse.ArgumentTypeError(f"Project must be 1-9, got {project}")
+    return project
+
+
 def parse_range(arg: str) -> tuple[int, int] | int:
     """Parse range argument: '5', '1-10', or '1..10'."""
     try:
@@ -210,6 +221,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip confirmation",
     )
 
+    # clean: delete all samples on the device
+    clean_parser = subparsers.add_parser(
+        "clean", help="Clean entire device (delete ALL samples, reset all projects, asks for confirmation)"
+    )
+    clean_parser.add_argument(
+        "--factory-tar",
+        metavar="TAR",
+        default=None,
+        help="Also upload this factory project TAR over all 9 projects "
+        "(restores factory pads/patterns/scenes/settings, e.g. a TAR captured "
+        "from a fresh device via `krate get-project 1 factory.tar`)",
+    )
+    clean_parser.add_argument(
+        "-y",
+        "--yes",
+        "-f",
+        "--force",
+        "-q",
+        "--quiet",
+        dest="yes",
+        action="store_true",
+        help="Skip confirmation",
+    )
+
     # audition
     audition_parser = subparsers.add_parser("audition", aliases=["play"], help="Trigger on-device sample preview")
     audition_parser.add_argument("slot", type=validate_slot, help="Slot number (1-999)")
@@ -291,6 +326,98 @@ def build_parser() -> argparse.ArgumentParser:
         "--raw", "--original", dest="raw", action="store_true", help="Use raw filename"
     )
     squash_parser.add_argument(
+        "-y",
+        "--yes",
+        "-f",
+        "--force",
+        "-q",
+        "--quiet",
+        dest="yes",
+        action="store_true",
+        help="Skip confirmation",
+    )
+
+    # pads: pad -> sample assignment view (like the EP sample tool)
+    pads_parser = subparsers.add_parser(
+        "pads", help="Show which sample each pad/key triggers (pad grid per project)"
+    )
+    pads_parser.add_argument(
+        "-p",
+        "--project",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Project number 1-9 (default: active project on device)",
+    )
+    pads_parser.add_argument(
+        "-a",
+        "--all",
+        action="store_true",
+        help="Show pad maps for all projects",
+    )
+    pads_parser.add_argument(
+        "--set",
+        nargs=3,
+        action="append",
+        metavar=("GROUP", "PAD", "SLOT"),
+        default=[],
+        help="Assign SLOT to pad PAD (1-12) of group GROUP (A-D); SLOT 0 clears the pad. Repeatable.",
+    )
+
+    # projects: list / switch / rename projects
+    projects_parser = subparsers.add_parser(
+        "projects", help="List and manage projects (1-9)"
+    )
+    proj_sub = projects_parser.add_subparsers(dest="projects_action")
+    proj_sub.add_parser("list", help="List projects, marking the active one (default)")
+    proj_use = proj_sub.add_parser("use", help="Switch the active project on the device")
+    proj_use.add_argument("project", type=validate_project, help="Project number 1-9")
+    proj_rename = proj_sub.add_parser("rename", help="Rename a project")
+    proj_rename.add_argument("project", type=validate_project, help="Project number 1-9")
+    proj_rename.add_argument("name", help="New project name")
+
+    # get-project: download an entire project as a TAR archive
+    get_proj_parser = subparsers.add_parser(
+        "get-project", help="Download an entire project (TAR archive)"
+    )
+    get_proj_parser.add_argument("project", type=validate_project, help="Project number 1-9")
+    get_proj_parser.add_argument("output", nargs="?", help="Output .tar file or directory")
+    get_proj_parser.add_argument(
+        "-y", "--yes", action="store_true", help="Overwrite if exists"
+    )
+
+    # put-project: upload a project TAR (replaces + reloads the project)
+    put_proj_parser = subparsers.add_parser(
+        "put-project", help="Upload an entire project from a TAR archive"
+    )
+    put_proj_parser.add_argument("project", type=validate_project, help="Project number 1-9")
+    put_proj_parser.add_argument("file", help="Project TAR file")
+    put_proj_parser.add_argument(
+        "-y",
+        "--yes",
+        "-f",
+        "--force",
+        "-q",
+        "--quiet",
+        dest="yes",
+        action="store_true",
+        help="Skip confirmation",
+    )
+
+    # get-all: download all files (all samples + all projects)
+    get_all_parser = subparsers.add_parser(
+        "get-all", help="Download all files (all samples and all projects)"
+    )
+    get_all_parser.add_argument(
+        "output", nargs="?", default=".", help="Output directory (default: cwd)"
+    )
+
+    # put-all: upload all files from a get-all directory
+    put_all_parser = subparsers.add_parser(
+        "put-all", help="Upload all files from a get-all directory"
+    )
+    put_all_parser.add_argument("directory", help="Directory with manifest.json")
+    put_all_parser.add_argument(
         "-y",
         "--yes",
         "-f",
@@ -412,6 +539,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Use the built-in DirectoryTree file picker instead of yazi.",
+    )
+    tui_parser.add_argument(
+        "--factory-tar",
+        metavar="TAR",
+        default=None,
+        help="Factory project TAR uploaded over all projects when cleaning the device (C key)",
     )
 
     return parser

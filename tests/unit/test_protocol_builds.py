@@ -2,8 +2,8 @@ import pytest
 from core.models import CMD_FILE, FileOp, MetaType, UPLOAD_PARENT_NODE
 from core.types import Packed7
 from core.models import (
-    MetadataGetLegacyRequest, DeleteRequest, DownloadInitRequest, 
-    DownloadChunkRequest, FileListRequest, MetadataGetRequest, UploadInitRequest
+    MetadataGetLegacyRequest, DeleteRequest, DownloadInitRequest,
+    DownloadChunkRequest, FileListRequest, MetadataGetRequest, MetadataSetRequest, UploadInitRequest
 )
 
 
@@ -54,6 +54,21 @@ def test_build_metadata_get_request_node_1000_page_0_decodes_raw():
     msg = MetadataGetRequest(node_id=1000, page=0).pack_payload()
     raw = _decode_payload(msg)
     assert raw == bytes([FileOp.METADATA, MetaType.GET, 0x03, 0xE8, 0x00, 0x00])
+
+
+def test_build_metadata_set_request_is_nul_terminated_like_official_tool():
+    # Official capture captures/sniffer-rename54-txrx.jsonl#L5 sends a METADATA
+    # SET for pad node 9506 whose raw payload is 07 01 25 22 + '{"sym":53}' + 0x00.
+    # The device rejects the SET with status 0x01 when the JSON is not
+    # NUL-terminated, so the terminator is part of the wire contract.
+    msg = MetadataSetRequest(node_id=9506, metadata_json='{"sym":53}')
+    raw = _decode_payload(msg.pack_payload())
+    assert raw == bytes([FileOp.METADATA, MetaType.SET, 0x25, 0x22]) + b'{"sym":53}\x00'
+    # cross-check against the captured official bytes (payload after cmd/seq)
+    official = bytes.fromhex(
+        "F000207633406C5C0500070125227B227300796D223A35337D0000F7"
+    )
+    assert msg.pack_payload() == official[8:-1]
 
 
 def test_build_upload_init_request_slot_12_includes_parent_node():

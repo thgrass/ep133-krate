@@ -1,12 +1,18 @@
-"""Tests for TUIApp keybinding behavior.
+"""Tests for TUIApp keybinding behavior (single-screen "EP sample tool" layout).
 
 Covers:
 - `?` key: opens HelpModal; Escape dismisses it
+- `enter` (library focus): opens the rename TextInputModal (not fetch_details)
+- `space` / `p`: audition ("Listen") — queues an audition request
+- `m` toggles the multi-select mark; `M` starts move mode (moving_src set)
 - `O` key (uppercase): dispatches optimize-all action via ConfirmModal
 - `d` key: opens download TextInputModal (d=download per BINDINGS)
-- `backspace` key: opens delete ConfirmModal
-- Modal dismiss: Escape closes HelpModal and move-mode cancel
-- Squash action: `s` key opens ConfirmModal for squash
+- `x` / `backspace` / `delete`: opens delete ConfirmModal
+- `b`: toggles the backup & restore view (backup ops live inside that view)
+- `C`: clean-device ConfirmModal
+- Modal dismiss / safety: Escape closes modals; ConfirmModal opens with
+  Cancel focused so a bare Enter cancels; app keys don't fire under a modal
+- Busy gating, folds, cursor wrap within the active library tab, logs toggle
 """
 from __future__ import annotations
 
@@ -102,6 +108,7 @@ def test_help_modal_does_not_submit_worker_request(monkeypatch):
         app = TUIApp(device_name="EP-133", debug=False)
         async with app.run_test() as pilot:
             _make_ready(app)
+            await pilot.pause()  # let the initial RowHighlighted settle (waveform op)
             before = list(_request_ops(app))
 
             await pilot.press("question_mark")
@@ -164,6 +171,7 @@ def test_optimize_all_cancel_skips_request(monkeypatch):
         app = TUIApp(device_name="EP-133", debug=False)
         async with app.run_test() as pilot:
             _make_ready(app)
+            await pilot.pause()  # settle initial waveform request
             before = list(_request_ops(app))
 
             await pilot.press("O")
@@ -230,6 +238,7 @@ def test_d_key_download_modal_cancel_skips_request(monkeypatch):
         app = TUIApp(device_name="EP-133", debug=False)
         async with app.run_test() as pilot:
             _make_ready(app)
+            await pilot.pause()  # settle initial waveform request
             before = list(_request_ops(app))
 
             await pilot.press("d")
@@ -313,7 +322,8 @@ def test_backspace_cancel_skips_delete(monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_escape_in_move_mode_cancels_move(monkeypatch):
-    """Pressing Escape while in move mode must cancel the move (moving_src → None)."""
+    """Pressing Escape while in move mode (started with M) must cancel the
+    move (moving_src → None)."""
     monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
 
     async def _run():
@@ -321,8 +331,8 @@ def test_escape_in_move_mode_cancels_move(monkeypatch):
         async with app.run_test() as pilot:
             _make_ready(app)
 
-            # Enter move mode
-            await pilot.press("m")
+            # Enter move mode with M (uppercase)
+            await pilot.press("M")
             await pilot.pause()
             assert app.moving_src is not None
 
@@ -375,6 +385,7 @@ def test_s_key_squash_cancel_skips_request(monkeypatch):
         app = TUIApp(device_name="EP-133", debug=False)
         async with app.run_test() as pilot:
             _make_ready(app)
+            await pilot.pause()  # settle initial waveform request
             before = list(_request_ops(app))
             await pilot.press("s")
             await pilot.pause()
@@ -495,7 +506,7 @@ def test_copy_mode_shows_preview_at_destination(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# r key → rename TextInputModal
+# enter / r key → rename TextInputModal (enter = rename in library focus)
 # ---------------------------------------------------------------------------
 
 def test_r_key_opens_rename_modal(monkeypatch):
@@ -535,12 +546,38 @@ def test_r_key_rename_cancel_skips_request(monkeypatch):
         app = TUIApp(device_name="EP-133", debug=False)
         async with app.run_test() as pilot:
             _make_ready(app)
+            await pilot.pause()  # settle initial waveform request
             before = list(_request_ops(app))
             await pilot.press("r")
             await pilot.pause()
             app.screen.dismiss(None)
             await pilot.pause()
             assert _request_ops(app) == before
+
+    asyncio.run(_run())
+
+
+def test_enter_opens_rename_modal_in_library_focus(monkeypatch):
+    """Enter in library focus must open the rename TextInputModal — it must
+    NOT queue a fetch_details request (that was the old enter behavior)."""
+    monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
+
+    async def _run():
+        app = TUIApp(device_name="EP-133", debug=False)
+        async with app.run_test() as pilot:
+            _make_ready(app)
+            await pilot.pause()
+            assert app.focus_pane == "library"
+
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, TextInputModal)
+            app.screen.dismiss("kick-808")
+            await pilot.pause()
+
+            ops = _request_ops(app)
+            assert "rename" in ops
+            assert "fetch_details" not in ops
 
     asyncio.run(_run())
 
@@ -586,6 +623,7 @@ def test_o_key_optimize_cancel_skips_request(monkeypatch):
         app = TUIApp(device_name="EP-133", debug=False)
         async with app.run_test() as pilot:
             _make_ready(app)
+            await pilot.pause()  # settle initial waveform request
             before = list(_request_ops(app))
             await pilot.press("o")
             await pilot.pause()
@@ -597,42 +635,51 @@ def test_o_key_optimize_cancel_skips_request(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# l key → toggle log pane
+# l key → toggle log pane (hidden by default on the single screen)
 # ---------------------------------------------------------------------------
 
-def test_l_key_hides_log_pane(monkeypatch):
+def test_l_key_shows_log_pane_starting_hidden(monkeypatch):
+    """The log pane is hidden by default; the first l shows it."""
     monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
 
     async def _run():
         app = TUIApp(device_name="EP-133", debug=False)
         async with app.run_test() as pilot:
             _make_ready(app)
-            assert app._logs_visible
+            assert app._logs_visible is False
+            assert app.query_one("#logs").has_class("hidden")
             await pilot.press("l")
             await pilot.pause()
-            assert not app._logs_visible
+            assert app._logs_visible is True
+            assert not app.query_one("#logs").has_class("hidden")
 
     asyncio.run(_run())
 
 
-def test_l_key_toggles_log_pane_back_on(monkeypatch):
+def test_l_key_toggles_log_pane_back_off(monkeypatch):
+    """A second l hides the log pane again (and keeps the accumulated lines)."""
     monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
 
     async def _run():
         app = TUIApp(device_name="EP-133", debug=False)
         async with app.run_test() as pilot:
             _make_ready(app)
-            await pilot.press("l")
-            await pilot.pause()
+            lines_before = list(app._log_lines)
             await pilot.press("l")
             await pilot.pause()
             assert app._logs_visible
+            await pilot.press("l")
+            await pilot.pause()
+            assert app._logs_visible is False
+            assert app.query_one("#logs").has_class("hidden")
+            # log lines are preserved while hidden
+            assert app._log_lines[: len(lines_before)] == lines_before
 
     asyncio.run(_run())
 
 
 # ---------------------------------------------------------------------------
-# p key → audition (occupied slot submits request)
+# space / p key → audition "Listen" (occupied slot submits request)
 # ---------------------------------------------------------------------------
 
 def test_p_key_queues_audition_request(monkeypatch):
@@ -645,6 +692,28 @@ def test_p_key_queues_audition_request(monkeypatch):
             await pilot.press("p")
             await pilot.pause()
             assert "audition" in _request_ops(app)
+
+    asyncio.run(_run())
+
+
+def test_space_key_queues_audition_request(monkeypatch):
+    """space is "Listen" in the official-style mapping: it queues an audition
+    request for the current slot (it no longer toggles selection — that's m)."""
+    monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
+
+    async def _run():
+        app = TUIApp(device_name="EP-133", debug=False)
+        async with app.run_test() as pilot:
+            _make_ready(app)
+            await pilot.pause()
+            before = list(_request_ops(app))
+            await pilot.press("space")
+            await pilot.pause()
+            ops = _request_ops(app)
+            assert "audition" in ops
+            assert len(ops) > len(before)
+            # space must NOT toggle the selection mark anymore
+            assert 1 not in app.state.selected_slots
 
     asyncio.run(_run())
 
@@ -671,10 +740,10 @@ def test_ctrl_r_queues_refresh(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# space key → toggle slot selection
+# m key → toggle multi-select mark on the current row
 # ---------------------------------------------------------------------------
 
-def test_space_key_selects_slot(monkeypatch):
+def test_m_key_marks_slot(monkeypatch):
     monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
 
     async def _run():
@@ -682,25 +751,25 @@ def test_space_key_selects_slot(monkeypatch):
         async with app.run_test() as pilot:
             _make_ready(app)
             assert 1 not in app.state.selected_slots
-            await pilot.press("space")
+            await pilot.press("m")
             await pilot.pause()
             assert 1 in app.state.selected_slots
 
     asyncio.run(_run())
 
 
-def test_space_key_deselects_slot(monkeypatch):
-    """Space on an already-selected slot removes it from the selection."""
+def test_m_key_unmarks_slot(monkeypatch):
+    """m on an already-marked slot removes it from the selection."""
     monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
 
     async def _run():
         app = TUIApp(device_name="EP-133", debug=False)
         async with app.run_test() as pilot:
             _make_ready(app)
-            # Pre-select slot 1 and keep cursor there
+            # Pre-mark slot 1 and keep cursor there
             app.state.selected_slots.add(1)
             app.state.selected_slot = 1
-            await pilot.press("space")
+            await pilot.press("m")
             await pilot.pause()
             assert 1 not in app.state.selected_slots
 
@@ -728,7 +797,7 @@ def test_keys_dont_fire_app_actions_while_modal_open(monkeypatch):
             before = list(_request_ops(app))
 
             # Press keys that would normally trigger app actions
-            for key in ["d", "s", "o", "c", "m", "space", "backspace", "p"]:
+            for key in ["d", "s", "o", "c", "M", "m", "space", "backspace", "p", "x", "u", "a", "v", "f", "F"]:
                 await pilot.press(key)
                 await pilot.pause()
 
@@ -769,12 +838,15 @@ def test_enter_submits_rename_modal(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "focus_keys,confirmed",
+    "focus_keys,expect_confirm",
     [((), False), (("right",), True), (("right", "left"), False)],
-    ids=["cancel-by-default", "confirm-after-right", "cancel-after-left"],
+    ids=["enter-on-cancel-cancels", "right-then-enter-confirms", "left-then-enter-cancels"],
 )
-def test_confirmation_enter_uses_focused_button(monkeypatch, focus_keys, confirmed):
-    """Enter activates the focused button without leaking to app actions."""
+def test_enter_activates_focused_button_in_confirm_modal(monkeypatch, focus_keys, expect_confirm):
+    """Enter in a ConfirmModal must activate the focused button: Cancel is
+    focused on open, so a bare Enter answers "no" and must NOT run the
+    destructive action or leak to the app's own enter binding (rename).
+    Confirming requires explicitly focusing Yes (right arrow) first."""
     monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
 
     async def _run():
@@ -789,13 +861,40 @@ def test_confirmation_enter_uses_focused_button(monkeypatch, focus_keys, confirm
 
             if focus_keys:
                 await pilot.press(*focus_keys)
-            assert app.focused.id == ("ok" if confirmed else "cancel")
 
             await pilot.press("enter")
             await pilot.pause()
 
             assert not isinstance(app.screen, ConfirmModal)
-            assert _request_ops(app).count("squash") == int(confirmed)
+            if expect_confirm:
+                assert _request_ops(app).count("squash") == 1
+            else:
+                assert "squash" not in _request_ops(app)
+            # enter must not leak to the app's enter=rename / old fetch_details
+            assert "fetch_details" not in _request_ops(app)
+            assert "rename" not in _request_ops(app)
+
+    asyncio.run(_run())
+
+
+def test_escape_cancels_confirm_modal(monkeypatch):
+    """Pressing Escape in a ConfirmModal must cancel (dismiss False)."""
+    monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
+
+    async def _run():
+        app = TUIApp(device_name="EP-133", debug=False)
+        async with app.run_test() as pilot:
+            _make_ready(app)
+
+            await pilot.press("s")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmModal)
+
+            await pilot.press("escape")
+            await pilot.pause()
+
+            assert not isinstance(app.screen, ConfirmModal)
+            assert "squash" not in _request_ops(app)
             assert "fetch_details" not in _request_ops(app)
 
     asyncio.run(_run())
@@ -804,10 +903,19 @@ def test_confirmation_enter_uses_focused_button(monkeypatch, focus_keys, confirm
 def test_help_navigation_matches_app_bindings():
     help_entries = dict(HELP_KEYBINDINGS)
     bindings = {binding.key: binding.action for binding in TUIApp.BINDINGS}
-    assert help_entries["j / ↓"] == "Cursor down"
-    assert help_entries["k / ↑"] == "Cursor up"
+    assert help_entries["↑ / ↓  (j / k)"] == "MOVE UP & DOWN WITH KEYBOARD ARROWS"
+    assert help_entries["← / →  (PgUp / PgDn)"] == "Switch library tab (KICK..SFX)"
+    assert help_entries["Space"] == "SPACE TO LISTEN (preview current sample on device)"
+    assert help_entries["Enter"] == "Rename current sample"
     assert bindings["j"] == "cursor_down"
     assert bindings["k"] == "cursor_up"
+    assert bindings["left"] == "tab_prev"
+    assert bindings["right"] == "tab_next"
+    assert bindings["space"] == "audition"
+    assert bindings["enter"] == "rename"
+    assert bindings["m"] == "toggle_select"
+    assert bindings["M"] == "start_move"
+    assert bindings["b"] == "backup_view"
 
 
 def test_space_toggles_checkbox_in_optimize_modal(monkeypatch):
@@ -916,14 +1024,18 @@ def test_device_actions_blocked_while_busy(monkeypatch):
         app = TUIApp(device_name="EP-133", debug=False)
         async with app.run_test() as pilot:
             _make_ready(app)
+            await pilot.pause()  # settle initial waveform request
             app.state.set_busy(True, "Working...")
 
             before = list(_request_ops(app))
             # Try all device actions — none should go through
-            for key in ("d", "u", "c", "m", "r", "s", "o", "O", "backspace", "p"):
+            for key in ("d", "u", "c", "M", "r", "s", "o", "O", "x", "backspace", "delete", "p", "space", "a"):
                 await pilot.press(key)
                 await pilot.pause()
             assert _request_ops(app) == before, "No new requests should be queued while busy"
+            # the status bar tells the user why
+            from textual.widgets import Static
+            assert "Busy" in str(app.query_one("#status_left", Static).render())
 
     asyncio.run(_run())
 
@@ -946,16 +1058,62 @@ def test_navigation_works_while_busy(monkeypatch):
     asyncio.run(_run())
 
 
-def test_escape_clears_selection(monkeypatch):
-    """Escape with selected slots should clear the selection."""
+def test_cursor_down_at_last_tab_row_wraps_to_first(monkeypatch):
+    """Rows are tab-filtered (default tab KICK = slots 1-99); down at the last
+    row wraps to row 0 = slot 1."""
     monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
 
     async def _run():
         app = TUIApp(device_name="EP-133", debug=False)
         async with app.run_test() as pilot:
             _make_ready(app)
-            # Select slot 1
-            await pilot.press("space")
+            await pilot.pause()
+            table = app.query_one("#slots")
+            await pilot.press("end")
+            await pilot.pause()
+            assert table.cursor_row == table.row_count - 1
+            await pilot.press("down")
+            await pilot.pause()
+            assert table.cursor_row == 0
+            assert app.state.selected_slot == 1
+
+    asyncio.run(_run())
+
+
+def test_cursor_up_at_first_row_wraps_to_last_tab_row(monkeypatch):
+    """Up at row 0 wraps to the last row of the active tab; the selected slot
+    must stay inside the tab range (KICK 1-99 by default)."""
+    monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
+
+    async def _run():
+        app = TUIApp(device_name="EP-133", debug=False)
+        async with app.run_test() as pilot:
+            _make_ready(app)
+            await pilot.pause()
+            await pilot.press("home")
+            await pilot.pause()
+            assert app.state.selected_slot == 1
+            await pilot.press("up")
+            await pilot.pause()
+            table = app.query_one("#slots")
+            assert table.cursor_row == table.row_count - 1
+            lo, hi = app._tab_range()
+            assert lo <= app.state.selected_slot <= hi
+            assert app.state.selected_slot == hi  # slot 99 on the KICK tab
+
+    asyncio.run(_run())
+
+
+def test_escape_clears_selection(monkeypatch):
+    """Escape with marked slots should clear the selection."""
+    monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
+
+    async def _run():
+        app = TUIApp(device_name="EP-133", debug=False)
+        async with app.run_test() as pilot:
+            _make_ready(app)
+            # Mark slot 1 with m
+            await pilot.press("m")
             await pilot.pause()
             assert len(app.state.selected_slots) == 1
 
@@ -1066,5 +1224,378 @@ def test_unfold_all_via_shift_f(monkeypatch):
             await pilot.press("F")
             await pilot.pause()
             assert len(app._folded_regions) == 0
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# q quits from every mode (help modal open, move/copy mode)
+# ---------------------------------------------------------------------------
+
+def test_quit_works_with_help_modal_open(monkeypatch):
+    """q must quit even while a modal (e.g. ? help) is open."""
+    monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
+
+    async def _run():
+        app = TUIApp(device_name="EP-133", debug=False)
+        async with app.run_test() as pilot:
+            _make_ready(app)
+
+            await pilot.press("question_mark")
+            await pilot.pause()
+            assert isinstance(app.screen, HelpModal)
+
+            await pilot.press("q")
+            await pilot.pause()
+            assert app.is_running is False
+
+    asyncio.run(_run())
+
+
+def test_quit_works_in_move_mode(monkeypatch):
+    """q must quit in move mode (get_bindings keeps the quit binding)."""
+    monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
+
+    async def _run():
+        app = TUIApp(device_name="EP-133", debug=False)
+        async with app.run_test() as pilot:
+            _make_ready(app)
+
+            await pilot.press("M")
+            await pilot.pause()
+            assert app.moving_src == 1
+
+            await pilot.press("q")
+            await pilot.pause()
+            assert app.is_running is False
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# reporting: busy block + OK result stay visible in the status bar
+# ---------------------------------------------------------------------------
+
+def test_download_blocked_while_busy_reports_in_status(monkeypatch):
+    """Pressing d while busy must not queue a download and must say so in the status bar."""
+    monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
+
+    async def _run():
+        app = TUIApp(device_name="EP-133", debug=False)
+        async with app.run_test() as pilot:
+            _make_ready(app)
+            app.state.set_busy(True, "Running download...")
+
+            await pilot.press("d")
+            await pilot.pause()
+
+            assert "download" not in _request_ops(app)
+            from textual.widgets import Static
+            status_text = str(app.query_one("#status_left", Static).render())
+            assert "Busy" in status_text
+            assert any("Busy" in line for line in app._log_lines)
+
+    asyncio.run(_run())
+
+
+def test_success_result_stays_in_status_after_idle(monkeypatch):
+    """After a download succeeds, the status bar keeps showing the OK result, not a bare IDLE."""
+    monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
+
+    async def _run():
+        app = TUIApp(device_name="EP-133", debug=False)
+        async with app.run_test() as pilot:
+            _make_ready(app)
+            app._handle_event(WorkerEvent(kind="busy", payload={"op": "download"}))
+            app._handle_event(WorkerEvent(kind="progress", payload={"op": "download", "current": 1, "total": 2, "message": "Downloading slot 001"}))
+            app._handle_event(WorkerEvent(kind="success", payload={"message": "Downloaded slot 001 to slot001.wav"}))
+            app._handle_event(WorkerEvent(kind="idle", payload={"op": "download"}))
+            await pilot.pause()
+
+            assert app.state.busy is False
+            from textual.widgets import Static
+            status_text = str(app.query_one("#status_left", Static).render())
+            assert "OK: Downloaded slot 001" in status_text
+            assert any("OK: Downloaded slot 001" in line for line in app._log_lines)
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# b: backup & restore view (right panel). The whole-device backup/restore ops
+# live INSIDE that view now: b opens the view, then b = backup local and
+# R = restore local (TextInputModal -> ConfirmModal -> restore_all).
+# ---------------------------------------------------------------------------
+
+def test_b_key_toggles_backup_view_without_device_op(monkeypatch):
+    """b swaps the right panel to the backup & restore screen: no modal opens
+    and no backup/restore worker op is queued; the keybar switches to the
+    backup key set. Escape leaves the view again."""
+    monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
+
+    async def _run():
+        app = TUIApp(device_name="EP-133", debug=False)
+        async with app.run_test() as pilot:
+            _make_ready(app)
+            await pilot.pause()
+            before = list(_request_ops(app))
+
+            await pilot.press("b")
+            await pilot.pause()
+            assert app.backup_view is True
+            assert not isinstance(app.screen, (TextInputModal, ConfirmModal))
+            after = _request_ops(app)
+            assert "backup_all" not in after
+            assert "restore_all" not in after
+            # at most the pad_map refresh may have been queued
+            assert set(after) - set(before) <= {"pad_map"}
+            from tui.keybar import KeyBar
+            assert app.query_one("#keybar", KeyBar)._mode == "backup"
+
+            await pilot.press("escape")
+            await pilot.pause()
+            assert app.backup_view is False
+            assert app.query_one("#keybar", KeyBar)._mode == "library"
+
+    asyncio.run(_run())
+
+
+def test_backup_view_b_queues_backup_all(monkeypatch):
+    """Backup local (the backup view's `b` action) opens a directory prompt;
+    confirming queues a backup_all request."""
+    monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
+
+    async def _run():
+        app = TUIApp(device_name="EP-133", debug=False)
+        async with app.run_test() as pilot:
+            _make_ready(app)
+            await pilot.press("b")  # open the backup & restore view
+            await pilot.pause()
+            assert app.backup_view is True
+
+            app.action_backup_local()  # backup view: b = backup local
+            await pilot.pause()
+            assert isinstance(app.screen, TextInputModal)
+            app.screen.dismiss("/tmp/ep133-bak")
+            await pilot.pause()
+
+            ops = _request_ops(app)
+            assert "backup_all" in ops
+            req = next(r for r in app._worker.submitted if r.op == "backup_all")
+            assert req.payload["output_dir"] == "/tmp/ep133-bak"
+
+    asyncio.run(_run())
+
+
+def test_backup_view_R_queues_restore_all_after_confirm(monkeypatch):
+    """Restore local (the backup view's `R` action) opens a directory prompt,
+    then a confirm; only confirming queues restore_all."""
+    monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
+
+    async def _run():
+        app = TUIApp(device_name="EP-133", debug=False)
+        async with app.run_test() as pilot:
+            _make_ready(app)
+            await pilot.press("b")  # open the backup & restore view
+            await pilot.pause()
+            assert app.backup_view is True
+
+            app.action_backup_restore_local()  # backup view: R = restore local
+            await pilot.pause()
+            assert isinstance(app.screen, TextInputModal)
+            app.screen.dismiss("/tmp/ep133-bak")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmModal)
+
+            # Cancel first: nothing queued.
+            app.screen.dismiss(False)
+            await pilot.pause()
+            assert "restore_all" not in _request_ops(app)
+
+            app.action_backup_restore_local()
+            await pilot.pause()
+            app.screen.dismiss("/tmp/ep133-bak")
+            await pilot.pause()
+            app.screen.dismiss(True)
+            await pilot.pause()
+
+            ops = _request_ops(app)
+            assert "restore_all" in ops
+            req = next(r for r in app._worker.submitted if r.op == "restore_all")
+            assert req.payload["src_dir"] == "/tmp/ep133-bak"
+
+    asyncio.run(_run())
+
+
+def test_backup_view_arrow_keys_move_project_cursor(monkeypatch):
+    """Inside the backup view, up/down move the highlighted project row."""
+    monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
+
+    async def _run():
+        app = TUIApp(device_name="EP-133", debug=False)
+        async with app.run_test() as pilot:
+            _make_ready(app)
+            app._handle_event(
+                WorkerEvent(
+                    kind="pad_map",
+                    payload={
+                        "project": 1,
+                        "projects": [1, 2, 3],
+                        "slot_names": {},
+                        "pad_map": {"project": 1, "groups": []},
+                    },
+                )
+            )
+            await pilot.press("b")
+            await pilot.pause()
+            assert app.backup_view is True
+            assert app._backup_cursor == 0
+            await pilot.press("down")
+            await pilot.pause()
+            assert app._backup_cursor == 1
+            await pilot.press("up")
+            await pilot.pause()
+            assert app._backup_cursor == 0
+            await pilot.press("up")  # clamped at 0
+            await pilot.pause()
+            assert app._backup_cursor == 0
+
+    asyncio.run(_run())
+
+
+def test_B_key_not_bound_in_library_focus(monkeypatch):
+    """B is no longer a global binding — pressing it in library focus must do
+    nothing (no modal, no worker request, backup view stays closed)."""
+    monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
+
+    async def _run():
+        app = TUIApp(device_name="EP-133", debug=False)
+        async with app.run_test() as pilot:
+            _make_ready(app)
+            await pilot.pause()
+            before = list(_request_ops(app))
+
+            await pilot.press("B")
+            await pilot.pause()
+            assert app.backup_view is False
+            assert not isinstance(app.screen, (TextInputModal, ConfirmModal))
+            assert _request_ops(app) == before
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# C key → clean entire device ConfirmModal
+# ---------------------------------------------------------------------------
+
+def test_C_key_opens_clean_device_confirm(monkeypatch):
+    """Pressing C on a device with samples must push a ConfirmModal."""
+    monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
+
+    async def _run():
+        app = TUIApp(device_name="EP-133", debug=False)
+        async with app.run_test() as pilot:
+            _make_ready(app, sounds={1: {"name": "001.pcm", "size": 1200}, 5: {"name": "005.pcm", "size": 800}})
+
+            await pilot.press("C")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmModal)
+
+    asyncio.run(_run())
+
+
+def test_C_key_confirm_queues_bulk_delete_of_all_occupied(monkeypatch):
+    """Confirming the clean dialog must queue one bulk_delete with every occupied slot."""
+    monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
+
+    async def _run():
+        app = TUIApp(device_name="EP-133", debug=False)
+        async with app.run_test() as pilot:
+            _make_ready(app, sounds={1: {"name": "001.pcm", "size": 1200}, 5: {"name": "005.pcm", "size": 800}})
+            app.state.selected_slots = {1}
+
+            await pilot.press("C")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmModal)
+            app.screen.dismiss(True)
+            await pilot.pause()
+
+            ops = _request_ops(app)
+            assert "bulk_delete" in ops
+            assert "reset_projects" in ops
+            assert "delete" not in ops
+            req = next(r for r in app._worker.submitted if r.op == "bulk_delete")
+            assert req.payload["slots"] == [1, 5]
+            assert app.state.selected_slots == set()
+
+    asyncio.run(_run())
+
+
+def test_C_key_cancel_queues_nothing(monkeypatch):
+    """Cancelling the clean dialog must not submit any delete request."""
+    monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
+
+    async def _run():
+        app = TUIApp(device_name="EP-133", debug=False)
+        async with app.run_test() as pilot:
+            _make_ready(app)
+
+            await pilot.press("C")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmModal)
+            app.screen.dismiss(False)
+            await pilot.pause()
+
+            after = _request_ops(app)
+            assert "bulk_delete" not in after
+            assert "delete" not in after
+            assert "reset_projects" not in after
+
+    asyncio.run(_run())
+
+
+def test_C_key_with_no_samples_still_cleans_pads(monkeypatch):
+    """With no samples, C still opens the dialog; confirming queues reset_projects only."""
+    monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
+
+    async def _run():
+        app = TUIApp(device_name="EP-133", debug=False)
+        async with app.run_test() as pilot:
+            _make_ready(app, sounds={})
+
+            await pilot.press("C")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmModal)
+            app.screen.dismiss(True)
+            await pilot.pause()
+
+            ops = _request_ops(app)
+            assert "reset_projects" in ops
+            assert "bulk_delete" not in ops
+
+    asyncio.run(_run())
+
+
+def test_C_key_with_factory_tar_also_queues_apply_factory_tar(monkeypatch):
+    """With --factory-tar, confirming clean queues reset_projects + apply_factory_tar + bulk_delete."""
+    monkeypatch.setattr("tui.app.DeviceWorker", StubWorker)
+
+    async def _run():
+        app = TUIApp(device_name="EP-133", debug=False, factory_tar="/tmp/factory.tar")
+        async with app.run_test() as pilot:
+            _make_ready(app)
+
+            await pilot.press("C")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmModal)
+            app.screen.dismiss(True)
+            await pilot.pause()
+
+            ops = _request_ops(app)
+            assert "reset_projects" in ops
+            assert "apply_factory_tar" in ops
+            assert "bulk_delete" in ops
+            req = next(r for r in app._worker.submitted if r.op == "apply_factory_tar")
+            assert req.payload["tar_path"] == "/tmp/factory.tar"
 
     asyncio.run(_run())

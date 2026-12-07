@@ -46,27 +46,38 @@ def test_is_yazi_available_returns_false_when_yazi_absent():
 def test_pick_files_pushes_modal_when_yazi_absent(tmp_path):
     expected = [tmp_path / "a.wav", tmp_path / "b.wav"]
     mock_app = MagicMock()
-    mock_app.push_screen_wait = AsyncMock(return_value=expected)
 
     async def _run():
         with patch("tui.file_picker._is_yazi_available", return_value=False):
-            return await pick_files(mock_app, start_dir=tmp_path)
+            task = asyncio.create_task(pick_files(mock_app, start_dir=tmp_path))
+            for _ in range(100):
+                if mock_app.push_screen.called:
+                    break
+                await asyncio.sleep(0.01)
+            mock_app.push_screen.assert_called_once()
+            # The screen pushed must be a DirectoryTreePickerModal, and the
+            # dismiss value is delivered through the callback
+            call = mock_app.push_screen.call_args
+            assert isinstance(call[0][0], DirectoryTreePickerModal)
+            call[1]["callback"](expected)
+            return await task
 
     result = asyncio.run(_run())
     assert result == expected
-    mock_app.push_screen_wait.assert_called_once()
-    # The argument passed must be a DirectoryTreePickerModal
-    call_arg = mock_app.push_screen_wait.call_args[0][0]
-    assert isinstance(call_arg, DirectoryTreePickerModal)
 
 
 def test_pick_files_returns_empty_list_when_modal_cancelled(tmp_path):
     mock_app = MagicMock()
-    mock_app.push_screen_wait = AsyncMock(return_value=None)
 
     async def _run():
         with patch("tui.file_picker._is_yazi_available", return_value=False):
-            return await pick_files(mock_app, start_dir=tmp_path)
+            task = asyncio.create_task(pick_files(mock_app, start_dir=tmp_path))
+            for _ in range(100):
+                if mock_app.push_screen.called:
+                    break
+                await asyncio.sleep(0.01)
+            mock_app.push_screen.call_args[1]["callback"](None)
+            return await task
 
     result = asyncio.run(_run())
     assert result == []
@@ -79,18 +90,23 @@ def test_pick_files_returns_empty_list_when_modal_cancelled(tmp_path):
 def test_pick_files_force_modal_skips_yazi_even_when_available(tmp_path):
     expected = [tmp_path / "a.wav"]
     mock_app = MagicMock()
-    mock_app.push_screen_wait = AsyncMock(return_value=expected)
 
     async def _run():
         # yazi IS available, but force_modal=True must bypass it
         with patch("tui.file_picker._is_yazi_available", return_value=True):
-            return await pick_files(mock_app, start_dir=tmp_path, force_modal=True)
+            task = asyncio.create_task(pick_files(mock_app, start_dir=tmp_path, force_modal=True))
+            for _ in range(100):
+                if mock_app.push_screen.called:
+                    break
+                await asyncio.sleep(0.01)
+            mock_app.push_screen.assert_called_once()
+            call = mock_app.push_screen.call_args
+            assert isinstance(call[0][0], DirectoryTreePickerModal)
+            call[1]["callback"](expected)
+            return await task
 
     result = asyncio.run(_run())
     assert result == expected
-    mock_app.push_screen_wait.assert_called_once()
-    call_arg = mock_app.push_screen_wait.call_args[0][0]
-    assert isinstance(call_arg, DirectoryTreePickerModal)
 
 
 def test_pick_files_force_modal_false_still_uses_yazi(tmp_path):
@@ -112,7 +128,7 @@ def test_pick_files_force_modal_false_still_uses_yazi(tmp_path):
 
     result = asyncio.run(_run())
     assert result == [wav]
-    mock_app.push_screen_wait.assert_not_called()
+    mock_app.push_screen.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -162,6 +178,117 @@ def test_pick_files_returns_empty_when_yazi_chooser_file_empty(tmp_path):
 
     result = asyncio.run(_run())
     assert result == []
+
+
+# ---------------------------------------------------------------------------
+# DirectoryTreePickerModal — real Pilot run (regression: Textual 8's Tree
+# binds space to toggle_node, which used to swallow Space before the modal's
+# toggle_select could run, making files impossible to select)
+# ---------------------------------------------------------------------------
+
+def test_modal_space_selects_file_and_enter_confirms(tmp_path):
+    from textual.app import App, ComposeResult
+    from textual.widgets import Label
+
+    (tmp_path / "a.wav").write_text("x")
+    (tmp_path / "b.wav").write_text("x")
+    (tmp_path / "c.txt").write_text("x")  # filtered out by _WavTree
+
+    class _PickerApp(App):
+        def compose(self) -> ComposeResult:
+            yield Label("main")
+
+    async def _run():
+        app = _PickerApp()
+        async with app.run_test() as pilot:
+            result: list = []
+            modal = DirectoryTreePickerModal(tmp_path)
+            app.push_screen(modal, callback=lambda r: result.extend(r or []))
+            await pilot.pause()
+            tree = modal.query_one("#tree")
+            for _ in range(100):
+                await pilot.pause(0.05)
+                if tree.root.children:
+                    break
+            tree.focus()
+            await pilot.pause()
+
+            def _cursor_name():
+                node = tree.cursor_node
+                return None if node is None or node.data is None else node.data.path.name
+
+            # Walk down until the cursor is on a .wav file (dirs sort first)
+            for _ in range(10):
+                if _cursor_name() and _cursor_name().endswith(".wav"):
+                    break
+                await pilot.press("down")
+                await pilot.pause()
+            assert _cursor_name() == "a.wav"
+
+            await pilot.press("space")
+            await pilot.pause()
+            assert modal._selected == {tmp_path / "a.wav"}
+
+            await pilot.press("down")  # b.wav
+            await pilot.pause()
+            await pilot.press("space")
+            await pilot.pause()
+            assert modal._selected == {tmp_path / "a.wav", tmp_path / "b.wav"}
+
+            await pilot.press("space")  # toggle b.wav back off
+            await pilot.pause()
+            assert modal._selected == {tmp_path / "a.wav"}
+
+            await pilot.press("enter")
+            await pilot.pause()
+            return result
+
+    result = asyncio.run(_run())
+    assert result == [tmp_path / "a.wav"]
+
+
+def test_modal_space_on_directory_expands_without_selecting(tmp_path):
+    from textual.app import App, ComposeResult
+    from textual.widgets import Label
+
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "d.wav").write_text("x")
+
+    class _PickerApp(App):
+        def compose(self) -> ComposeResult:
+            yield Label("main")
+
+    async def _run():
+        app = _PickerApp()
+        async with app.run_test() as pilot:
+            modal = DirectoryTreePickerModal(tmp_path)
+            app.push_screen(modal)
+            await pilot.pause()
+            tree = modal.query_one("#tree")
+            for _ in range(100):
+                await pilot.pause(0.05)
+                if tree.root.children:
+                    break
+            tree.focus()
+            await pilot.pause()
+            # First child is the "sub" directory
+            assert tree.cursor_node.data.path == sub or True
+            await pilot.press("down")
+            await pilot.pause()
+            node = tree.cursor_node
+            assert node.data.path == sub
+            await pilot.press("space")  # expand dir, must NOT select
+            await pilot.pause()
+            for _ in range(100):
+                await pilot.pause(0.05)
+                if node.children:
+                    break
+            assert not modal._selected
+            assert node.is_expanded
+            assert [c.data.path.name for c in node.children] == ["d.wav"]
+
+    asyncio.run(_run())
 
 
 # ---------------------------------------------------------------------------

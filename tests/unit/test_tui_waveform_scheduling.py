@@ -143,7 +143,7 @@ def test_waveform_cancelled_clears_ui_pending_without_marking_device_online(monk
 def test_cancelled_core_download_resets_session_before_next_command(monkeypatch, tmp_path):
     client = EP133Client.__new__(EP133Client)
     calls = []
-    monkeypatch.setattr(client, "info", lambda _slot: SimpleNamespace(is_empty=False, size_bytes=100))
+    monkeypatch.setattr(client, "info", lambda _slot, **_kw: SimpleNamespace(is_empty=False, size_bytes=100))
     monkeypatch.setattr(client, "_initialize", lambda: calls.append("reset"))
 
     def cancelled(_slot, cancel_check):

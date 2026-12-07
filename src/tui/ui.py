@@ -35,7 +35,11 @@ def _rich_size_color(size_bytes: int) -> str:
     idx = min(len(palette) - 1, int(ratio * len(palette)))
     return f"on {palette[idx]}"
 
-def table_row_values(row: VisibleRow, selected: bool = False) -> tuple[Any, ...]:
+def table_row_values(row: VisibleRow, selected: bool = False, assigned: bool = False) -> tuple[Any, ...]:
+    """One sample-library row, official EP sample tool style:
+    marker, slot, name, duration (0.5S), size (44.0KB), assigned dot, actions."""
+    from .tool_widgets import fmt_dur, fmt_size
+
     if isinstance(row, FoldedRegion):
         label = Text(
             f"── {row.count} empty slots ({row.start_slot}–{row.end_slot}) ──",
@@ -47,71 +51,29 @@ def table_row_values(row: VisibleRow, selected: bool = False) -> tuple[Any, ...]
     marker = Text("●", style="bold green") if selected else Text(" ")
 
     if not row.loaded:
-        return (marker, Text(f"{row.slot:03d}", style="dim"), Text("?", style="dim"), Text("?", style="dim"), Text("?", style="dim"), Text("?", style="dim"), Text("?", style="dim"))
+        q = Text("?", style="dim")
+        return (marker, Text(f"{row.slot:03d}", style="dim"), q, q, q, Text(" ", style="dim"), Text("  ", style="dim"))
 
     if not row.exists:
-        return (marker, Text(f"{row.slot:03d}", style="dim"), Text("(empty)", style="dim"), Text("-", style="dim", justify="right"), Text("-", style="dim"), Text("-", style="dim"), Text("-", style="dim", justify="right"))
+        dash = Text("-", style="dim", justify="right")
+        return (marker, Text(f"{row.slot:03d}", style="dim"), Text("(empty)", style="dim"), dash, dash, Text(" ", style="dim"), Text("  ", style="dim"))
 
     slot_txt = Text(f"{row.slot:03d}")
     name_txt = Text(row.name)
 
-    # If it exists but channels is 0, we haven't loaded node metadata yet
-    if row.channels == 0:
-        size_str = Sample.format_size(row.size_bytes)
-        color_style = _rich_size_color(row.size_bytes)
-        size_txt = Text(size_str, style=color_style, justify="right") if color_style else Text(size_str, justify="right")
-        return (marker, slot_txt, name_txt, size_txt, Text("?", style="dim"), Text("?", style="dim"), Text("?", style="dim", justify="right"))
+    sr = row.samplerate or 0
+    ch = max(row.channels, 1)
+    dur_str = fmt_dur(row.size_bytes / (sr * ch * 2)) if sr and row.size_bytes else "-"
+    dur_txt = Text(dur_str, style="dim", justify="right")
 
-    abbr = Sample.channels_label(row.channels)
-    channels_txt = Text(abbr, style="bold red" if row.channels == 2 else "dim")
-
-    rate_txt = Text(str(row.samplerate))
-
-    size_str = Sample.format_size(row.size_bytes)
+    size_str = fmt_size(row.size_bytes)
     color_style = _rich_size_color(row.size_bytes)
     size_txt = Text(size_str, style=color_style, justify="right") if color_style else Text(size_str, justify="right")
 
-    dur_str = Sample.format_duration(row.size_bytes, row.samplerate, row.channels)
-    dur_txt = Text(dur_str, justify="right")
+    dot = Text("●", style="bold orange1") if assigned else Text(" ")
+    acts = Text("↓x", style="dim")
 
-    return (marker, slot_txt, name_txt, size_txt, channels_txt, rate_txt, dur_txt)
-
-
-class DetailsWidget(Static):
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__("", **kwargs)
-        self._slot: int = 1
-        self._row: SlotRow | None = None
-        self._details: dict[str, Any] | None = None
-
-    def set_slot(self, slot: int, row: SlotRow | None, details: dict[str, Any] | None) -> None:
-        self._slot = slot
-        self._row = row
-        self._details = details
-        self.refresh()
-
-    def render(self) -> RenderableType:
-        slot = self._slot
-        row = self._row
-        if row is None or not row.exists:
-            return f"Slot {slot:03d}\n\n(empty)"
-        channels = row.channels if row.channels else "-"
-        rate = row.samplerate if row.samplerate else "-"
-        lines = [
-            f"Slot: {slot:03d}",
-            f"Name: {row.name}",
-            f"Size: {row.size_bytes} bytes",
-            f"Channels: {channels}",
-            f"Rate: {rate}",
-        ]
-        if self._details:
-            sym = self._details.get("sym")
-            fmt = self._details.get("format")
-            if sym:
-                lines.append(f"Symbol: {sym}")
-            if fmt:
-                lines.append(f"Format: {fmt}")
-        return "\n".join(lines)
+    return (marker, slot_txt, name_txt, dur_txt, size_txt, dot, acts)
 
 
 class TextInputModal(ModalScreen[str | None]):
@@ -158,6 +120,12 @@ class TextInputModal(ModalScreen[str | None]):
 class ConfirmModal(ModalScreen[bool]):
     BINDINGS = [
         Binding("escape", "cancel", "Cancel", priority=True),
+        # Enter activates the focused button (Cancel is focused on open, so the
+        # default answer is "no"). Non-priority so a focused Button handles it
+        # first; this binding is the fallback that also keeps Enter from
+        # leaking to the app's own enter bindings while the modal is open.
+        Binding("enter", "default", show=False),
+        Binding("q", "app.quit", "Quit", show=False, priority=True),
         Binding("left", "focus_cancel", show=False),
         Binding("right", "focus_ok", show=False),
     ]
@@ -182,6 +150,17 @@ class ConfirmModal(ModalScreen[bool]):
     def action_ok(self) -> None:
         self.dismiss(True)
 
+    def action_default(self) -> None:
+        """Enter with no button handling it: activate the focused button.
+
+        Cancel is focused when the modal opens, so a bare Enter answers "no".
+        """
+        focused = self.focused
+        if focused is not None and getattr(focused, "id", None) == "ok":
+            self.dismiss(True)
+        else:
+            self.dismiss(False)
+
     def action_focus_cancel(self) -> None:
         self.query_one("#cancel", Button).focus()
 
@@ -201,6 +180,7 @@ class OptimizeModal(ModalScreen[tuple[bool, int | None, float | None, float] | N
     BINDINGS = [
         Binding("escape", "cancel", "Cancel", priority=True),
         Binding("enter", "ok", "Optimize", priority=True),
+        Binding("q", "app.quit", "Quit", show=False, priority=True),
     ]
 
     def __init__(self, message: str):
@@ -255,33 +235,37 @@ class OptimizeModal(ModalScreen[tuple[bool, int | None, float | None, float] | N
 
 # All keybindings shown in the help overlay.  Each entry is (key_display, description).
 HELP_KEYBINDINGS: list[tuple[str, str]] = [
-    # Navigation
-    ("k / ↑", "Cursor up"),
-    ("j / ↓", "Cursor down"),
-    ("Ctrl+U", "Page up"),
-    ("Ctrl+D", "Page down"),
-    # Sample operations
-    ("Enter", "Load details for current slot"),
-    ("d", "Download sample"),
-    ("u", "Upload sample(s) via file picker (yazi or built-in)"),
-    ("c", "Copy sample to another slot"),
-    ("m", "Start move (navigate then Enter to drop)"),
-    ("r", "Rename sample"),
-    ("Backspace / Del", "Delete sample (or selected slots)"),
-    ("o", "Optimize sample (mono/downsample/stretch)"),
-    ("s", "Squash: fill all empty slots"),
-    # Selection
-    ("Space", "Toggle slot selection / move cursor down"),
+    # Library navigation (official sample tool keys)
+    ("↑ / ↓  (j / k)", "MOVE UP & DOWN WITH KEYBOARD ARROWS"),
+    ("← / →  (PgUp / PgDn)", "Switch library tab (KICK..SFX)"),
+    ("Home / End", "First / last row in tab"),
+    ("Space", "SPACE TO LISTEN (preview current sample on device)"),
+    ("Enter", "Rename current sample"),
+    ("m", "Toggle multi-select mark on row"),
     ("v", "Select slots by expression (e.g. 1-10, 200)"),
+    # Sample operations
+    ("u", "Upload: pick audio file(s) into free slots at cursor"),
+    ("d", "Download sample (arrow icon in the official tool)"),
+    ("x / Del", "Delete sample (X icon) — asks first"),
+    ("M / c", "Move / copy current slot (Enter to drop)"),
+    ("a", "Assign selected slot to the active pad"),
+    ("o / O", "Optimize sample / all stereo samples"),
+    ("s", "Squash: fill all empty slots"),
+    ("f / F", "Fold / unfold empty slot runs"),
+    # Device faceplate (left panel, focus with Tab)
+    ("Tab", "Switch focus: library <-> device pads"),
+    ("arrows (device)", "Move pad cursor in the active group"),
+    ("g / G (device)", "Switch group A-D"),
+    ("1-9 (device)", "Show project 1-9 on the faceplate"),
+    ("Enter (device)", "Play the pad under the cursor"),
+    ("a / x (device)", "Assign selected slot to / clear the pad"),
+    ("u (device)", "Upload file(s) and assign to the pad"),
     # View
-    ("f", "Toggle fold: collapse consecutive empty slots"),
+    ("b", "backup & restore screen (projects, local backup, factory)"),
     ("l", "Toggle log pane"),
     ("Ctrl+R", "Reload inventory from device"),
     ("?", "Show this help overlay"),
     ("q", "Quit"),
-    # Move mode (active after pressing m)
-    ("Enter  (move mode)", "Drop / swap with current slot"),
-    ("Escape (move mode)", "Cancel move"),
 ]
 
 
@@ -325,7 +309,7 @@ class HelpModal(ModalScreen[None]):
 
     BINDINGS = [
         Binding("escape", "dismiss_help", "Close", show=False),
-        Binding("q", "dismiss_help", "Close", show=False),
+        Binding("q", "app.quit", "Quit", show=False, priority=True),
     ]
 
     def compose(self) -> ComposeResult:
@@ -336,7 +320,7 @@ class HelpModal(ModalScreen[None]):
                     with Horizontal(classes="help_row"):
                         yield Static(key, classes="help_key")
                         yield Static(desc, classes="help_desc")
-            yield Static("Press Escape or q to close", id="help_footer")
+            yield Static("Press Escape to close · q quits the app", id="help_footer")
 
     def action_dismiss_help(self) -> None:
         self.dismiss(None)

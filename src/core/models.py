@@ -247,8 +247,14 @@ class JsonField(Field):
     def pack(self, instance) -> bytes:
         import json
         val = self.__get__(instance, type(instance)) or {}
-        if isinstance(val, str): return val.encode("utf-8")
-        return json.dumps(val, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if isinstance(val, str):
+            raw = val.encode("utf-8")
+        else:
+            raw = json.dumps(val, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        # The device expects the JSON as a NUL-terminated string: every official
+        # capture ends the METADATA SET / PUT-open JSON payload with 0x00, and an
+        # unterminated JSON is rejected with status 0x01 on OS 2.5.1.
+        return raw + b"\x00"
 
     def unpack(self, data: bytes, offset: int) -> tuple[dict, int]:
         import json

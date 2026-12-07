@@ -12,6 +12,7 @@ import sys
 from typing import Protocol, runtime_checkable
 
 from core.models import Sample
+from core.pads import PadMap
 
 
 class Colors:
@@ -53,6 +54,7 @@ class View(Protocol):
     # --- domain-data methods (View owns the presentation decision) ---
     def render_samples(self, samples: list[Sample], start: int, end: int) -> None: ...
     def sample_detail(self, info: Sample) -> None: ...
+    def render_pad_map(self, pad_map: PadMap, slot_names: dict[int, str]) -> None: ...
 
 
 
@@ -193,6 +195,69 @@ class TerminalView:
             self._print_line(f"   Size: {info.formatted_size}")
             self._print_line(f"   Duration: {info.duration_str}s")
 
+    # --- pad map grid ---
+
+    _PAD_CELL_W = 22
+
+    @staticmethod
+    def _cell(text: str, width: int) -> str:
+        if len(text) > width:
+            text = text[: width - 1] + "…"
+        return text.ljust(width)
+
+    def _pad_border(self, left: str, mid: str, right: str) -> str:
+        w = self._PAD_CELL_W
+        return "  " + left + (f"{'─' * w}{mid}") * 2 + f"{'─' * w}{right}"
+
+    def _pad_grid(self, group, slot_names: dict[int, str]) -> None:
+        w = self._PAD_CELL_W
+        self._print_line(self._pad_border("┌", "┬", "┐"))
+        for row in range(4):
+            pads = list(group.pads[row * 3 : row * 3 + 3])
+            while len(pads) < 3:
+                pads.append(None)
+            head_cells: list[str] = []
+            name_cells: list[str] = []
+            for p in pads:
+                if p is None:
+                    head_cells.append(self._cell("", w))
+                    name_cells.append(self._cell("", w))
+                    continue
+                slot_str = f"{p.slot:03d}" if p.slot else "---"
+                head = f"[{p.keypad}] {slot_str}"
+                name = str(slot_names.get(p.slot, "")) if p.slot else "(empty)"
+                # truncate/pad visible text first, then add color so the
+                # escape codes never break the cell width
+                head = self._cell(head, w)
+                name = self._cell(name, w)
+                if not p.slot:
+                    head = f"{Colors.FG_DIM}{head}{Colors.RESET}"
+                if not p.slot:
+                    name = f"{Colors.FG_DIM}{name}{Colors.RESET}"
+                head_cells.append(head)
+                name_cells.append(name)
+            self._print_line("  │" + "│".join(head_cells) + "│")
+            self._print_line("  │" + "│".join(name_cells) + "│")
+            if row < 3:
+                self._print_line(self._pad_border("├", "┼", "┤"))
+            else:
+                self._print_line(self._pad_border("└", "┴", "┘"))
+
+    def render_pad_map(self, pad_map: PadMap, slot_names: dict[int, str]) -> None:
+        header = f"  Project {pad_map.project}"
+        if pad_map.name:
+            header += f'  "{pad_map.name}"'
+        self._print_line()
+        self._print_line(f"{Colors.CYAN}{header}{Colors.RESET}")
+        self._print_line(
+            f"  {Colors.FG_DIM}pad [key] = keypad key that triggers the pad{Colors.RESET}"
+        )
+        for group in pad_map.groups:
+            self._print_line(
+                f"  {Colors.BOLD}Group {group.label}{Colors.RESET}"
+                f"  {Colors.FG_DIM}(node {group.node_id}){Colors.RESET}"
+            )
+            self._pad_grid(group, slot_names)
 
 
 class SilentView:
@@ -226,6 +291,9 @@ class SilentView:
         pass
 
     def sample_detail(self, info: Sample) -> None:
+        pass
+
+    def render_pad_map(self, pad_map: PadMap, slot_names: dict[int, str]) -> None:
         pass
 
 
@@ -292,3 +360,33 @@ class JsonView:
         if getattr(info, "sym", None):
             d["sym"] = info.sym
         print(json.dumps(d))
+
+    def render_pad_map(self, pad_map: PadMap, slot_names: dict[int, str]) -> None:
+        print(
+            json.dumps(
+                {
+                    "project": pad_map.project,
+                    "node_id": pad_map.node_id,
+                    "name": pad_map.name,
+                    "groups": [
+                        {
+                            "label": g.label,
+                            "node_id": g.node_id,
+                            "pads": [
+                                {
+                                    "index": p.index,
+                                    "keypad": p.keypad,
+                                    "node_id": p.node_id,
+                                    "slot": p.slot,
+                                    "name": slot_names.get(p.slot) if p.slot else None,
+                                    "sample.start": p.start,
+                                    "sample.end": p.end,
+                                }
+                                for p in g.pads
+                            ],
+                        }
+                        for g in pad_map.groups
+                    ],
+                }
+            )
+        )

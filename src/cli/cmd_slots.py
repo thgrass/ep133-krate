@@ -3,6 +3,8 @@ from pathlib import Path
 
 from core.client import EP133Client, SlotEmptyError, EP133Error
 from core.models import Sample, MAX_SLOTS, MAX_SAMPLE_RATE
+from core.pads import assigned_pads
+from core.projects import apply_factory_tar, reset_projects
 from core.ops import (
     backup_copy,
     resolve_transfer_name,
@@ -245,6 +247,89 @@ def cmd_delete(args, view: View):
         except SlotEmptyError:
             view.info(f"Slot {args.slot} is already empty")
             return 1
+
+    return 0
+
+def cmd_clean(args, view: View):
+    assume_yes = bool(args.yes)
+    factory_tar = getattr(args, "factory_tar", None)
+    if factory_tar and not Path(factory_tar).is_file():
+        view.error(f"Factory TAR not found: {factory_tar}")
+        return 1
+
+    with EP133Client(args.device) as client:
+        sounds = client.list_sounds()
+        slots = sorted(int(s) for s in sounds.keys())
+        pads = assigned_pads(client)
+
+        if not slots and not pads:
+            view.info("Device is already clean — no samples, no pad assignments")
+            return 0
+
+        view.warn("This will clean the ENTIRE device:")
+        if slots:
+            total_size = sum(int(e.get("size") or 0) for e in sounds.values())
+            view.warn(
+                f"  - delete all {len(slots)} samples "
+                f"({Sample.format_size(total_size)}, slots {slots[0]:03d}-{slots[-1]:03d})"
+            )
+        if pads:
+            proj_txt = ", ".join(str(p) for p in sorted({p[0] for p in pads}))
+            view.warn(f"  - clear all {len(pads)} pad assignments (projects {proj_txt})")
+        view.warn("  - reset all projects to default (names, active pads) and activate project 1")
+        if factory_tar:
+            view.warn(f"  - upload factory TAR '{factory_tar}' over ALL 9 projects (factory pads/patterns/scenes/settings)")
+        prompt = "Really clean the ENTIRE device (samples + projects)? Are you sure?"
+        if not confirm(prompt, assume_yes):
+            view.step("Cancelled")
+            return 0
+
+        proj_failed = 0
+        pads_cleared = 0
+        view.step("Resetting projects (clearing pads, default names, project 1 active)...")
+        try:
+            summary = reset_projects(client, progress=lambda c, t, m: view.progress(c, t, m))
+            pads_cleared = int(summary.get("pads_cleared", 0))
+        except EP133Error as e:
+            proj_failed = 1
+            view.error(f"Failed to reset projects: {e}")
+
+        tar_failed = 0
+        if factory_tar:
+            view.step(f"Uploading factory TAR '{factory_tar}' to all projects...")
+            try:
+                apply_factory_tar(client, factory_tar, progress=lambda c, t, m: view.progress(c, t, m))
+            except EP133Error as e:
+                tar_failed = 1
+                view.error(f"Failed to upload factory TAR: {e}")
+
+        failed = []
+        for idx, slot in enumerate(slots, 1):
+            view.progress(idx, len(slots), f"(slot {slot:03d})")
+            try:
+                client.delete(slot)
+            except EP133Error as e:
+                failed.append((slot, str(e)))
+
+        for slot, err in failed:
+            view.error(f"Failed to delete slot {slot:03d}: {err}")
+
+        if failed or proj_failed or tar_failed:
+            view.error(
+                f"Cleaned {len(slots) - len(failed)}/{len(slots)} samples, "
+                f"{pads_cleared} pads; {len(failed) + proj_failed + tar_failed} step(s) failed"
+            )
+            return 1
+
+        bits = []
+        if slots:
+            bits.append(f"deleted {len(slots)} samples")
+        if pads_cleared:
+            bits.append(f"cleared {pads_cleared} pads")
+        if factory_tar:
+            bits.append("factory TAR applied to all projects")
+        bits.append("reset projects, project 1 active")
+        view.success(f"Device clean — {'; '.join(bits)}")
 
     return 0
 

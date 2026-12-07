@@ -123,10 +123,13 @@ class TuiState:
     busy: bool = False
     status: str = "idle"
     last_error: str | None = None
+    last_result: str = ""
 
     def set_busy(self, busy: bool, status: str = "") -> None:
         self.busy = busy
         self.status = status or ("busy" if busy else "idle")
+        if busy:
+            self.last_result = ""
 
     def apply_inventory(self, sounds: Mapping[int, Mapping[str, Any]]) -> None:
         previous = self.slots
